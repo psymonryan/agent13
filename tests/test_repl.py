@@ -26,6 +26,7 @@ import time
 from contextlib import ExitStack
 from unittest.mock import patch, MagicMock
 
+from agent13.core import DEFAULT_QUICK_VALUE
 from agent13.durable_records import DurableRecords
 from agent13.queue import AgentQueue
 from agent13.timing import TaskClock
@@ -203,6 +204,23 @@ class MockAgent:
         # even while the run loop has not started it.
         return not self.is_idle or self.queue.pending_count > 0
 
+    def release_pause_if_queue_empty(self) -> bool:
+        """Mirror of Agent.release_pause_if_queue_empty.
+
+        A /delete q that empties the queue ends a pause that has nothing
+        left to wait for. The real pause state machine (and its parked run
+        loop) is pinned in tests/test_queue_drain_idle.py and
+        tests/test_queue_drain_idle_integration.py; here the stub only has
+        to expose the same contract.
+        """
+        if self.pause_state != self.PauseState.PAUSED:
+            return False
+        if self.queue.pending_count > 0 or self.queue.current is not None:
+            return False
+        self.pause_state = self.PauseState.RUNNING
+        self.is_paused = False
+        return True
+
     def on_event(self, handler):
         self._handlers.append(handler)
         return handler
@@ -215,9 +233,12 @@ class MockAgent:
             pass
 
     async def add_message(
-        self, text, priority=False, interrupt=False, kind="prompt", data=None
+        self, text, priority=False, interrupt=False, kind="prompt", data=None,
+        reasoning_once=None,
     ):
-        self._calls.append(("add_message", text, priority, interrupt, kind, data))
+        self._calls.append(
+            ("add_message", text, priority, interrupt, kind, data, reasoning_once)
+        )
         msg = {"role": "user", "content": text}
         if interrupt:
             msg["interrupt"] = True
@@ -552,6 +573,51 @@ class TestPriorityPrefix:
 
         call = find_call(agent, "add_message")
         assert call[1] == "real message"
+
+
+# ── Feature: Question prefix (?) ──────────────────────────────────────────────
+
+
+class TestQuestionPrefix:
+    """The ? prefix is a one-shot quick value: it travels with the queue item
+    and never touches the session level."""
+
+    async def test_question_prefix_strips_and_sends_the_default(self):
+        """'?What did you mean' sends the quick value, prefix stripped."""
+        output, agent = await run_scenario(
+            ["?What did you mean by estate", "", "/quit"]
+        )
+
+        call = find_call(agent, "add_message")
+        assert call[1] == "What did you mean by estate"  # prefix stripped
+        assert call[2] is False  # priority
+        assert call[3] is False  # not interrupt
+        # The stub has no reasoning_quick_level, so this is the getattr
+        # fallback - i.e. the shipped default (":nothink").
+        assert call[6] == DEFAULT_QUICK_VALUE
+
+    async def test_question_prefix_uses_a_changed_quick_value(self):
+        def configure(agent):
+            agent.reasoning_quick_level = "none"
+
+        output, agent = await run_scenario(
+            ["?quick one", "", "/quit"], agent_config=configure
+        )
+
+        assert find_call(agent, "add_message")[6] == "none"
+
+    async def test_plain_message_sends_no_quick_value(self):
+        output, agent = await run_scenario(["plain message", "", "/quit"])
+
+        assert find_call(agent, "add_message")[6] is None
+
+    async def test_bare_question_mark_is_literal_text(self):
+        output, agent = await run_scenario(["?", "real message", "", "/quit"])
+
+        calls = find_calls(agent, "add_message")
+        assert calls[0][1] == "?"
+        assert calls[0][6] is None
+        assert calls[-1][1] == "real message"
 
 
 # ── Feature: Multi-line mode (/multi) ──────────────────────────────
@@ -1349,7 +1415,7 @@ class TestJournalCommand:
 
         calls = find_calls(agent, "add_message")
         assert calls, "the REPL did not queue the journal item"
-        # (name, text, priority, interrupt, kind, data)
+        # (name, text, priority, interrupt, kind, data, reasoning_once)
         assert calls[0][1] == "/journal last"
         assert calls[0][4] == "journal_last"
         assert "Journaling the most recent tool-using turn" in output

@@ -35,6 +35,7 @@ from agent13.truth_format import (
 from agent13.prompts import (
     AUTO_CONTEXT_CONTINUE_HINT,
     AUTO_CONTEXT_RECORD_FRESH_HINT,
+    AUTO_CONTEXT_RECORD_USER_HINT,
     DEFAULT_PROMPT,
     DEFAULT_REPORT_AND_COMPACT_PROMPT,
     DEFAULT_REPORT_AND_COMPACT_SUMMARY_PROMPT,
@@ -45,6 +46,8 @@ from agent13.llm import (
     append_assistant_message,
     categorize_error,
     detect_tool_calls_in_reasoning,
+    is_transient_backend_error,
+    is_unrecoverable_stream_error,
     LLMError,
     reload_agents_md,
 )
@@ -93,6 +96,58 @@ _MAX_EMPTY_STREAM_RETRIES = 2
 # connection is the fix, there is nothing to wait for). Don't hammer a
 # struggling backend.
 _EMPTY_STREAM_RETRY_BACKOFF = 0.5
+
+# Agent-level retries for a TRANSIENT backend refusal - a 5xx (llama-swap's
+# memory ceiling), a dropped connection, a timeout, a rate limit. The SDK
+# retries twice itself, but its backoff totals ~1-2s, which is far too short
+# for a memory ceiling that clears only when another model unloads. Three
+# attempts over about a minute, then the turn PARKS resumable: a refusal that
+# persists must not be hammered all night, and must never be mistaken for a
+# turn that completed (see is_transient_backend_error in llm.py).
+_MAX_API_RETRIES = 3
+_API_RETRY_BACKOFF = (5, 15, 45)
+
+# Every tool that can CHANGE a file, for the restart probe's `first_write`.
+# Not just the two file tools: write_file writes text only
+# (`path.write_text`), so the workbook replaced on 2026-12-03 cannot have come
+# from it - it came from a script run through `command`. A set of two would
+# have missed the one case the probe exists for. `edit_map`/`create_map` write
+# .itmz archives and `remote_put` writes on another machine; both are real
+# mutations of an artifact a user's action can depend on.
+MUTATING_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "command",
+        "edit_map",
+        "create_map",
+        "remote_put",
+    }
+)
+
+
+def _tool_target(call: dict) -> tuple[str, str]:
+    """(tool name, the argument that names what it acts on) for one tool call.
+
+    The tools disagree about the parameter name (`filepath` for the file
+    tools, `command` for the shell, `remote_path` for a transfer), so the
+    first present one wins rather than a per-tool table that would rot.
+    """
+    name = call.get("name", "") or ""
+    args = call.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except (ValueError, TypeError):
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    for key in ("filepath", "path", "command", "remote_path", "url"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            return name, value
+    return name, ""
+
 
 if TYPE_CHECKING:
     from agent13.mcp import MCPManager
@@ -308,6 +363,50 @@ class SpinnerSpeed(Enum):
     OFF = 0
 
 
+# Valid /reasoning levels. "off" sends no reasoning_effort request parameter
+# (the model name's own suffix convention governs); every other level is sent
+# as the request's reasoning_effort value. One home: the command layer
+# validates against this set, the corrupt-save fallback uses it, and the
+# status-bar segment renders it verbatim.
+REASONING_EFFORT_LEVELS = ("off", "none", "low", "medium", "high", "xhigh", "max")
+
+# The quick dial's DEFAULT value. It is a model-VARIANT suffix, not a level:
+# ":nothink" means "append this to whatever model I am on", so an unconfigured
+# `?` sends no reasoning_effort parameter at all on a provider that lists the
+# variant - a HARD thinking switch (measured 0 reasoning chars on a 200k-token
+# agentic session, where the parameter was only advisory). NOT cache-cheap by
+# construction: measured 2026-12-07 on oMLX, the FIRST switch to the variant in
+# a session re-prefilled the whole 210,719-token prompt (cached_tokens 0, TTFT
+# 449 s); the next variant request reused 204,800 of 213,931. Each lineage is
+# warm only once used. A provider without the variant falls back to
+# QUICK_FALLBACK_LEVEL below.
+DEFAULT_QUICK_VALUE = ":nothink"
+
+# The fallback when a quick value IS a suffix and it does not resolve (the
+# current model exposes no such variant). It must be a LEVEL, never a suffix -
+# returning a suffix here would put `reasoning_effort=":nothink"` on the wire.
+# "low" is the portable minimum: it clamps to the template floor on every
+# model measured, where "none" backfires on GLM and is a true zero only on
+# DeepSeek.
+QUICK_FALLBACK_LEVEL = "low"
+
+
+def is_variant_suffix(value) -> bool:
+    """True when a quick value names a model VARIANT (":nothink", ":medium").
+
+    The leading colon marks "a suffix to append to whatever model I am on" -
+    portable across models, and how the provider lists such entries
+    ("DeepSeek-V4.1-Flash-oQ4e-mtp:nothink"). The suffix itself is whatever
+    the provider exposes; nothing here is hardcoded to :nothink.
+    """
+    return (
+        isinstance(value, str)
+        and value.startswith(":")
+        and len(value) > 1
+        and " " not in value
+    )
+
+
 class Agent:
     """Event-driven agent that processes messages from a queue.
 
@@ -354,6 +453,7 @@ class Agent:
         response_format: dict = None,
         journal_mode: bool = False,
         remove_reasoning: bool = False,
+        tool_calls_in_reasoning: str = "notify",
         devel_mode: bool = False,
         skills_mode: bool = False,
         priming_enabled: bool = False,
@@ -380,6 +480,8 @@ class Agent:
             journal_mode: Enable context compaction via journal summaries.
             remove_reasoning: If True, strip reasoning tokens between turns.
                              Defaults to False (preserve reasoning between turns).
+            tool_calls_in_reasoning: "off" | "notify" | "execute" - what to do
+                with tool calls the model writes into its reasoning field.
             devel_mode: If True, include tools in the "devel" group (e.g. TUI viewer).
             skills_mode: If True, include tools in the "skills" group (e.g. skill tool).
             auto_context_threshold: Token threshold for the auto-context check.
@@ -445,6 +547,38 @@ class Agent:
         self.response_format = response_format
         self.journal_mode = journal_mode
         self.remove_reasoning = remove_reasoning
+        # Tool calls the model writes into its REASONING field instead of the
+        # standard tool_calls: "off" (do not even scan), "notify" (say so, but
+        # never execute) or "execute" (run them). Default "notify": the
+        # heuristic can turn a model merely DISCUSSING a tool into a real call
+        # with no arguments, so the find is surfaced rather than acted on.
+        # Set per run with --tool-calls-in-reasoning, per project with
+        # /tool-calls-in-reasoning pin, or here as the fallback.
+        self.tool_calls_in_reasoning = tool_calls_in_reasoning
+        # Reasoning-effort override for USER turns ("/reasoning <level>").
+        # "off" sends no reasoning_effort parameter - the model name's own
+        # suffix convention governs. System turns (wrap-up, compaction,
+        # journal reflection, goal questions) are always exempt: distillation
+        # quality is worth the wait. The project pin (pins.toml
+        # [reasoning_effort]) is applied right after, at the end of __init__.
+        self.reasoning_effort_level = "off"
+        # What the ? one-shot prefix sends (the "quick" dial). The default is
+        # the VARIANT suffix ":nothink" - a hard thinking switch, but not a
+        # free one: each lineage is warm only once used, so a session's first
+        # switch costs a full re-prefill (measured 2026-12-07: 210,719 tokens,
+        # cached 0, TTFT 449 s). A model without that variant falls back to
+        # QUICK_FALLBACK_LEVEL ("low", the portable minimum: "none" backfires
+        # on GLM templates and is a true zero only on DeepSeek).
+        # Changed via /reasoning quick <value>; pinned per project in
+        # pins.toml [reasoning_quick].
+        self.reasoning_quick_level = DEFAULT_QUICK_VALUE
+        # The level actually sent on the CURRENT stream (None = nothing
+        # sent). Set by _stream_and_emit; the front-ends' reasoning-render
+        # paths read it to detect a back-end ignoring "none".
+        self.reasoning_effort_sent: str | None = None
+        # Set once per session when reasoning content arrives on a stream
+        # that sent reasoning_effort="none". Surfaced once by the front-ends.
+        self.reasoning_none_ignored = False
         self._devel_mode = devel_mode
         self._skills_mode = skills_mode
         # Whether the skills *list* (descriptions) is in the system prompt.
@@ -474,7 +608,9 @@ class Agent:
         self._degenerate_snapshot_count = (
             0  # Per-session monotonic (snapshot filenames)
         )
-        self._degenerate_partial = None  # Held only while _save_degenerate_snapshot runs
+        self._degenerate_partial = (
+            None  # Held only while _save_degenerate_snapshot runs
+        )
         # Idle auto-save ([auto_save] idle_seconds / --auto-save-idle):
         # after this many seconds with nothing to do, write the daily
         # auto-save ONCE per idle period (0 = off). _idle_since is a
@@ -568,6 +704,7 @@ class Agent:
         self.response_format = response_format
         self.journal_mode = journal_mode
         self.remove_reasoning = remove_reasoning
+        self.tool_calls_in_reasoning = tool_calls_in_reasoning
 
         self._handlers: list[EventHandler] = []
         self._running = False
@@ -599,7 +736,18 @@ class Agent:
 
         # MCP manager (lazy initialization)
         self._mcp: Optional["MCPManager"] = None
-        self._mcp_server_configs: list = []  # Set via set_mcp_servers()
+        # The RAW configured list (set via set_mcp_servers). The project pins
+        # filter it at use time - see effective_mcp_server_configs().
+        self._mcp_server_configs: list = []
+        # A pin changed (/mcp on|off|reset, the configure panel): re-apply at
+        # the next USER TURN, never mid-turn. See _apply_tool_config_changes.
+        self._tool_config_dirty: bool = False
+
+        # The restart probe: set at a chain restart, consumed by the first
+        # tool-calls round after it, and None when no restart is being
+        # measured. Answers "did the restarted session continue the work or
+        # switch?" - which nothing measured before 2026-12-03.
+        self._restart_probe: dict | None = None
 
         # Incomplete turn tracking (set when loading a saved incomplete context)
         self._incomplete_turn_loaded: bool = False
@@ -616,6 +764,10 @@ class Agent:
         # how an in-flight acquire() learns that /polite off (or a re-key)
         # landed while it was polling.
         self._polite_generation = 0
+        # The queue item an in-flight lock wait is FOR (the run loop's
+        # between-items wait sets it, nothing else does). A /delete q that
+        # removes it ends the wait at once - see _polite_waited_item_is_gone.
+        self._polite_wait_item: Optional[QueueItem] = None
 
         # Journal manager for context compaction
         self.journal = JournalManager(
@@ -631,6 +783,23 @@ class Agent:
             status_idle=AgentStatus.IDLE,
             priming_enabled=priming_enabled,
         )
+
+        # Project pin for the reasoning-effort level (pins.toml
+        # [reasoning_effort], managed by /reasoning pin|unpin). Applied at
+        # construction so every startup in this project starts pinned. An
+        # unknown stored value is ignored - the level stays "off".
+        from agent13.pins import (
+            get_pinned_reasoning_effort,
+            get_pinned_reasoning_quick,
+        )
+
+        pinned = get_pinned_reasoning_effort()
+        if pinned in REASONING_EFFORT_LEVELS:
+            self.reasoning_effort_level = pinned
+        pinned_quick = get_pinned_reasoning_quick()
+        # A pin is either a level or a model-variant suffix (":nothink").
+        if pinned_quick in REASONING_EFFORT_LEVELS or is_variant_suffix(pinned_quick):
+            self.reasoning_quick_level = pinned_quick
 
     @property
     def messages(self) -> list[dict]:
@@ -713,6 +882,8 @@ class Agent:
         *,
         source: str = "assistant",
         tool_choice: str = "auto",
+        reasoning_effort: str | None = None,
+        model_override: str | None = None,
     ):
         """Stream an LLM response with centralized event handling.
 
@@ -742,15 +913,30 @@ class Agent:
         # Get all tools including MCP tools
         tools = await self.get_all_tools()
 
+        # The level actually sent on this stream - the front-ends' reasoning
+        # render paths read it to detect a back-end ignoring "none".
+        self.reasoning_effort_sent = reasoning_effort
+
+        # Per-call reasoning/content volume, for the always-on usage log
+        # below: how much the model actually thought on THIS call, visible
+        # in every session without --debug (2026-11-28: the effort parameter
+        # proved advisory in long agentic contexts - only measurement shows
+        # what a template really did).
+        reasoning_chars = 0
+        content_chars = 0
+
         async for event_type, data in stream_response_with_tools(
             self.client,
-            self.model,
+            # A resolved `?` variant sends its own model name for this turn
+            # (and no reasoning_effort - the variant's template governs).
+            model_override or self.model,
             messages,
             self.system_prompt,
             tools,
             tool_choice=tool_choice,
             session_date=self.session_date,
             session_started_at=self.session_started_at,
+            reasoning_effort=reasoning_effort,
         ):
             if event_type == "token_usage":
                 # Store as source of truth for context size
@@ -771,18 +957,117 @@ class Agent:
                     )
                 await self.emit(AgentEvent.TOKEN_USAGE, data)
                 if is_debug_enabled():
+                    # Per-call reasoning volume rides the gated usage event:
+                    # how much the model actually thought, at what effort
+                    # (2026-11-28: the effort parameter proved advisory in
+                    # long agentic contexts - only measurement shows what a
+                    # template really did). The usage chunk is the stream's
+                    # last, so the accumulators are complete here.
                     log_tps_event(
                         "agent_token_usage",
                         {
                             "prompt_tokens": data.get("prompt_tokens"),
                             "completion_tokens": data.get("completion_tokens"),
                             "total_tokens": data.get("total_tokens"),
+                            # Prefix-cache reuse: 0 = this call reprocessed the
+                            # whole prompt. The one number that separates a
+                            # cheap mode switch from a full prefill.
+                            "cached_tokens": data.get("cached_tokens"),
+                            "effort_sent": reasoning_effort,
+                            "reasoning_chars": reasoning_chars,
+                            "content_chars": content_chars,
                         },
                     )
                 # Handled centrally — don't yield to caller
                 continue
 
+            if (
+                event_type == "reasoning"
+                and reasoning_effort == "none"
+                and not self.reasoning_none_ignored
+            ):
+                # The back-end ignored reasoning_effort="none" - surface it
+                # once rather than failing silently. The turn proceeds; the
+                # front-ends check this flag at their reasoning-render paths.
+                self.reasoning_none_ignored = True
+                if is_debug_enabled():
+                    log_tps_event(
+                        "reasoning_none_ignored",
+                        {"note": "reasoning content arrived despite effort=none"},
+                    )
+
+            if event_type == "reasoning":
+                reasoning_chars += len(data) if isinstance(data, str) else 0
+            elif event_type == "content":
+                content_chars += len(data) if isinstance(data, str) else 0
+
             yield event_type, data
+
+    def model_variants(self, model: str | None = None) -> list[str]:
+        """Variant suffixes the provider offers for *model* (":nothink", ...).
+
+        Discovered from the provider's model list - whatever colon-suffixed
+        entries exist for the current model, in list order. Empty when the
+        provider exposes none (llama-swap had none, oMLX had one).
+        """
+        base = model if model is not None else self.model
+        prefix = f"{base}:"
+        return [
+            name[len(base) :]
+            for name in (self.available_models or [])
+            if name.startswith(prefix) and len(name) > len(prefix)
+        ]
+
+    def _resolve_model_override(self, item: "QueueItem | None" = None) -> str | None:
+        """The variant MODEL NAME this turn should use, or None for self.model.
+
+        A quick value of ":suffix" means "use <current model><suffix>" - but
+        only when the provider's list actually contains it. Measured
+        2026-11-28 on oMLX: the :nothink variant is a HARD thinking switch
+        (0 reasoning chars in a 200k-token agentic session, where the
+        reasoning_effort parameter was advisory). CORRECTED 2026-12-07: it is
+        NOT cache-cheap on first use - with tools in the request the server
+        replays the session's whole reasoning_content into the thinking prompt
+        and none into the variant's, so the two renders differ by the whole
+        reasoning volume (126k tokens on a 245-message session) and the first
+        switch is a full re-prefill (210,719 tokens, cached 0, TTFT 449 s).
+        Each lineage stays warm once used. Unresolvable -> None, and the
+        caller falls back to the default method (the level).
+        """
+        if item is None or not item.reasoning_once:
+            return None
+        if not is_variant_suffix(item.reasoning_once):
+            return None
+        candidate = f"{self.model}{item.reasoning_once}"
+        if candidate in (self.available_models or []):
+            return candidate
+        return None
+
+    def _resolve_reasoning_effort(self, item: "QueueItem | None" = None) -> str | None:
+        """The reasoning_effort value for a user turn, or None to send nothing.
+
+        Precedence: the item's one-shot override (`?` prefix, travels with
+        the queue item) > the session level ("/reasoning <level>") > nothing
+        ("off" defers to the model name's suffix convention). System turns
+        never call this - their _llm_turn calls omit the parameter entirely.
+        """
+        if item is not None and item.reasoning_once:
+            once = item.reasoning_once
+            # "off" as a one-shot means override-with-nothing: send no
+            # parameter at all, even when the session level would send one.
+            if once == "off":
+                return None
+            if is_variant_suffix(once):
+                # A variant carries its own template: send no parameter when
+                # it resolves. When it does not (the current model has no such
+                # variant), fall back to the portable level - never to the
+                # suffix itself, which is not a valid parameter value.
+                if self._resolve_model_override(item):
+                    return None
+                return QUICK_FALLBACK_LEVEL
+            return once
+        level = self.reasoning_effort_level
+        return None if level == "off" else level
 
     async def add_message(
         self,
@@ -791,6 +1076,7 @@ class Agent:
         interrupt: bool = False,
         kind: str = "prompt",
         data: dict = None,
+        reasoning_once: str | None = None,
     ) -> int:
         """Add a user message to the queue.
 
@@ -801,6 +1087,8 @@ class Agent:
             kind: Item kind - "prompt", "journal_last", "journal_all",
                   "compact", "clear", or "load"
             data: Optional metadata dict (e.g. {"compact_prompt": "..."})
+            reasoning_once: One-shot reasoning_effort for this item's turn
+                  (the `?` prefix); None = use the session level
 
         Returns:
             The queue item ID, or 0 when an empty prompt was refused.
@@ -812,7 +1100,12 @@ class Agent:
             return 0
 
         item_id = self.queue.add(
-            text, priority=priority, interrupt=interrupt, kind=kind, data=data
+            text,
+            priority=priority,
+            interrupt=interrupt,
+            kind=kind,
+            data=data,
+            reasoning_once=reasoning_once,
         )
 
         # Log user message
@@ -917,6 +1210,11 @@ class Agent:
                     # Set WAITING status so the TUI knows we're busy (processing=True).
                     # This makes ESC work and is_queued check pass during the polite wait.
                     await self._set_status(AgentStatus.WAITING)
+                    # Name the item this wait is FOR, so a /delete q that
+                    # removes it ends the wait instead of waiting out a lock
+                    # for work nobody wants any more (see
+                    # _polite_waited_item_is_gone).
+                    self._polite_wait_item = next_item
                     try:
                         held = await self._acquire_polite()
                     except asyncio.CancelledError:
@@ -926,6 +1224,8 @@ class Agent:
                         # just break so the loop restarts fresh.
                         await self._set_status(AgentStatus.IDLE)
                         break
+                    finally:
+                        self._polite_wait_item = None
                     # None = /polite off ended the wait. The item runs now,
                     # unlocked: the user turned politeness off, not the work.
                     _polite_acquired = held is not None
@@ -1040,6 +1340,28 @@ class Agent:
         self._pause_state = PauseState.RUNNING
         self._pause_event.set()  # Unblock the pause event
         return True
+
+    def release_pause_if_queue_empty(self) -> bool:
+        """End a pause that has nothing left to wait for.
+
+        Called after the queue is edited from a command (``/delete q``). A
+        pause with an EMPTY queue and no item in flight has no reason to
+        exist: the run loop is parked on ``_pause_event``, so nothing else
+        would ever wake it and the agent would sit in pause mode - with the
+        status bar keeping its stale queue count - until the user typed
+        ``/resume``. Waking the loop lets its own "nothing to continue"
+        branch end the task and report IDLE.
+
+        An item IN FLIGHT (``queue.current``) is a deliberate mid-turn pause:
+        the pause is protecting work already under way, so it is left alone.
+
+        Returns True if the pause was released.
+        """
+        if self._pause_state != PauseState.PAUSED:
+            return False
+        if self.queue.pending_count > 0 or self.queue.current is not None:
+            return False
+        return self.resume()
 
     @property
     def pause_state(self) -> PauseState:
@@ -1253,7 +1575,10 @@ class Agent:
                 )
 
                 # Now call LLM to continue
-                await self._llm_turn(_polite_acquired=_polite_acquired)
+                await self._llm_turn(
+                    _polite_acquired=_polite_acquired,
+                    reasoning_effort=self._resolve_reasoning_effort(),
+                )
                 # Post-turn journal reflection (Stage 12 equivalent): the
                 # resume path has no queue item, so _process_item's Stage 12
                 # never runs for a resumed turn. Without this, the turn's
@@ -1271,7 +1596,10 @@ class Agent:
                 await self._check_threshold_pre_turn(
                     _polite_acquired=_polite_acquired, resuming=True
                 )
-                await self._llm_turn(_polite_acquired=_polite_acquired)
+                await self._llm_turn(
+                    _polite_acquired=_polite_acquired,
+                    reasoning_effort=self._resolve_reasoning_effort(),
+                )
                 # Post-turn journal reflection — see case 1 above.
                 await self.journal.maybe_reflect_after_turn()
                 return True
@@ -1394,10 +1722,35 @@ class Agent:
                         AgentEvent.POLITE_WAIT_ENDED, {"reason": "cancelled"}
                     )
                     return None
+                if self._polite_waited_item_is_gone():
+                    # The item this wait was FOR was deleted (/delete q): end
+                    # the wait NOW rather than run it out for work nobody
+                    # wants. Returning None is safe - the run loop re-checks
+                    # the queue immediately after and takes its "item was
+                    # removed" branch (release + IDLE).
+                    #
+                    # Do NOT fall through to continue: the item stays gone, so
+                    # cancel_check raises again on the next tick with no await
+                    # in between - a 100% CPU spin of the shape this wait
+                    # produced on 2026-11-28.
+                    await self.emit(
+                        AgentEvent.POLITE_WAIT_ENDED, {"reason": "queue"}
+                    )
+                    return None
                 continue
             except PolitePauseRequested:
                 await self.emit(AgentEvent.POLITE_WAIT_ENDED, {"reason": "paused"})
                 await self._wait_if_paused(resume_status=resume_status)
+                if self._stop_event.is_set():
+                    # stop() unblocks the pause wait so run() can exit, but it
+                    # leaves _pause_state at PAUSED. Re-entering acquire() would
+                    # therefore raise PolitePauseRequested again immediately -
+                    # the pause event is still set, so _wait_if_paused() returns
+                    # at once - and this loop would spin at 100% CPU with the
+                    # event loop starved: the 2026-11-28 quit-while-paused lock
+                    # up (a /quit during a polite lock wait). Abandon the wait
+                    # instead; the caller sees _stop_event and exits.
+                    return None
 
     def _estimate_current_context_tokens(self) -> int:
         """Estimate the true current context size at the safe point.
@@ -1674,9 +2027,7 @@ class Agent:
             return "stop"
         return "nudge"
 
-    def _build_degenerate_partial(
-        self, content: str, reasoning: str
-    ) -> dict:
+    def _build_degenerate_partial(self, content: str, reasoning: str) -> dict:
         """The partial output as a message dict (for snapshot preservation)."""
         partial = {"role": "assistant", "content": content}
         if reasoning:
@@ -1908,8 +2259,7 @@ class Agent:
                     f"continue. (session total: {self._chain_count})"
                     if restart
                     and not self.goal_active
-                    and self._auto_context_chain_used
-                    >= self.auto_context_chain
+                    and self._auto_context_chain_used >= self.auto_context_chain
                     else None
                 )
                 if self.auto_context_action == "report_and_compact":
@@ -1964,7 +2314,23 @@ class Agent:
                     # prepended, because that is what the window is for. The
                     # message no longer quotes the user's last message - see
                     # agent13/goal.py and prompts.AUTO_CONTEXT_RECORD_FRESH_HINT.
-                    nudge = self._goal_restart_message()
+                    # ONE read of the journal feeds both the hint and the log.
+                    # owner_state is (owner, b. line, source heading) from the
+                    # b.-heading walk - a DIFFERENT walk from the for_user one,
+                    # and deliberately so: 451 of edmac's 504 entries carry no
+                    # handoff block but 401 of those carry a b. heading, so the
+                    # block walk would read "whose turn is it" from an entry
+                    # days older than the freshest statement of the next action.
+                    owner_state = self.durable_records.b_owner_state()
+                    nudge, hint_name = self._restart_hint(owner_state)
+                    # chat_cleared is exactly "the mechanical path ran": the
+                    # compact-only path reaches this same nudge without one, so
+                    # logging here is what covers BOTH kinds of restart.
+                    self._log_restart_carry(
+                        owner_state,
+                        hint_name,
+                        path="mechanical" if chat_cleared else "compact",
+                    )
                     # "injected" keeps the nudge inside the turn it lands in
                     # (is_turn_start) and off the API wire (LOCAL_MSG_KEYS) -
                     # it carries no user intent. The TUI's chain-restart
@@ -1979,7 +2345,18 @@ class Agent:
                         # the TUI renders the compact summary + nudge before
                         # the continuation turn streams in.
                         await self.emit(AgentEvent.CHAT_REBUILD, {})
-                    await self._llm_turn(_polite_acquired=_polite_acquired)
+                    # Chain continuation: still the user's turn, so the
+                    # session level (and the item's one-shot, variant
+                    # included) still applies.
+                    await self._llm_turn(
+                        _polite_acquired=_polite_acquired,
+                        reasoning_effort=self._resolve_reasoning_effort(
+                            self.queue.current
+                        ),
+                        model_override=self._resolve_model_override(
+                            self.queue.current
+                        ),
+                    )
                 else:
                     if is_debug_enabled():
                         log_tps_event(
@@ -2185,8 +2562,7 @@ class Agent:
                 "wrapup_rank_changed",
                 {
                     "moved": [
-                        {"ticket": t, "from": old, "to": new}
-                        for t, old, new in moves
+                        {"ticket": t, "from": old, "to": new} for t, old, new in moves
                     ],
                     "reported": self._rerank_reported(),
                     "encoding_before": encoding_of(before_order),
@@ -2344,9 +2720,7 @@ class Agent:
         # strongest possible reset between them.
         self._degenerate_streak = 0
         intro = self.durable_records.restart_intro()
-        skills_section = (
-            self._format_active_skills_section() if carry_skills else ""
-        )
+        skills_section = self._format_active_skills_section() if carry_skills else ""
         prefix = intro
         if skills_section:
             prefix += "\n\n" + skills_section
@@ -2357,9 +2731,7 @@ class Agent:
             self.messages[0]["content"] = prefix + "\n\n" + self.messages[0]["content"]
         else:
             # No records found — intro (+ skills) stands alone.
-            self.messages.append(
-                {"role": "user", "content": prefix, "injected": True}
-            )
+            self.messages.append({"role": "user", "content": prefix, "injected": True})
         # Tell the TUI to rebuild its display from the now-populated history.
         # The CHAT_CLEAR above already wiped the display; this repopulates it
         # so the user sees the injected records instead of a blank window.
@@ -2367,8 +2739,7 @@ class Agent:
             AgentEvent.CHAT_REBUILD,
             {
                 "system_line": (
-                    system_line
-                    or "Context compacted — showing session summary"
+                    system_line or "Context compacted — showing session summary"
                 )
             },
         )
@@ -2561,18 +2932,130 @@ class Agent:
                     },
                 )
 
-    def _goal_restart_message(self) -> str:
-        """The user message injected after a chain restart.
+    def _restart_hint(self, owner_state: tuple | None = None) -> tuple[str, str]:
+        """(message, hint name) injected after a chain restart.
 
-        Three cases, one text each: the goal line plus the record pointer when
-        a window with text is armed, the record pointer alone otherwise, and
-        the generic continue hint when there is no record at all.
+        The name is ``"continue"`` (no record), ``"user"`` or ``"fresh"``, and
+        it is returned from the SAME place that builds the text so the value
+        logged by ``restart_carry`` can never disagree with what was injected.
+
+        Four cases: the goal line plus the record pointer when a window with
+        text is armed, the record pointer alone otherwise, the generic continue
+        hint when there is no record at all, and - since 2026-12-03 - the
+        stand-by pointer when the entry's ``b.`` heading is tagged ``(USER)``.
+        That last one exists because "work the top ticket" is then the WRONG
+        instruction: it is what sent the agent to replace a workbook the user
+        was testing (the Edison case).
+
+        ``owner_state`` is ``(owner, b. line, source heading)`` from
+        ``durable_records.b_owner_state()``. The restart passes it in so the
+        hint and the log describe ONE read of the journal, which is megabytes
+        on a long-running focus; None reads it here, which is what the tests
+        and any other caller get.
         """
         if self.durable_records.records_mtime() <= 0:
-            return AUTO_CONTEXT_CONTINUE_HINT
+            return AUTO_CONTEXT_CONTINUE_HINT, "continue"
+        if owner_state is None:
+            owner_state = self.durable_records.b_owner_state()
+        if owner_state[0] == "user":
+            text, name = AUTO_CONTEXT_RECORD_USER_HINT, "user"
+        else:
+            text, name = AUTO_CONTEXT_RECORD_FRESH_HINT, "fresh"
         if self.goal_active and self._goal_text:
-            return f"Goal: {self._goal_text}\n{AUTO_CONTEXT_RECORD_FRESH_HINT}"
-        return AUTO_CONTEXT_RECORD_FRESH_HINT
+            return f"Goal: {self._goal_text}\n{text}", name
+        return text, name
+
+    def _goal_restart_message(self, owner_state: tuple | None = None) -> str:
+        """The restart message's text alone - the seam the tests drive."""
+        return self._restart_hint(owner_state)[0]
+
+    def _log_restart_carry(
+        self, owner_state: tuple, hint_name: str, path: str
+    ) -> None:
+        """One event per restart: what the record said, and which hint it chose.
+
+        Logged whatever the tag and whatever the hint, so a silent detector is
+        distinguishable from a quiet record.
+
+        ``b_line`` is here because it is the only place the user's action is
+        stated, and without it the log cannot say what the first action should
+        have been compared against. Be honest about its limit: it is NOT enough
+        on its own. The Edison ``b.`` reads "...run, choose the workbook..." and
+        never names the file that was replaced - the path lives in the record's
+        section 5 and in the ticket. So "did the first write touch what the
+        user's action depends on?" is a retro read with the log, the entry and
+        the record in hand, not a grep.
+
+        ``b_source`` names the entry the tag was read from: the b. walk steps
+        back over entries with no b. heading, so which entry said so is a fact
+        to record, not an assumption.
+
+        ``path`` separates the two kinds of restart - a mechanical rebuild and
+        a compact-only continuation - because they reach this same nudge.
+        """
+        owner, b_line, b_source = owner_state
+        # The probe measures what the restarted session does FIRST. Armed here
+        # and cleared by the first tool-calls round that follows.
+        self._restart_probe = {"owner": owner, "hint": hint_name, "action": False,
+                               "write": False}
+        if not is_debug_enabled():
+            return
+        pending_items, _source = self.durable_records.for_user_state()
+        unblocked, _blocked, _has = self._goal_ticket_counts()
+        log_tps_event(
+            "restart_carry",
+            {
+                "path": path,
+                "next_owner": owner,
+                "hint": hint_name,
+                "b_line": b_line,
+                "b_source": b_source,
+                "carry_present": False,  # stage 2 (the inflight key) is not built
+                "carry_chars": 0,
+                "for_user_carried": len(pending_items),
+                "unblocked_tickets": unblocked,
+            },
+        )
+
+    def _probe_first_actions(self, tool_calls: list[dict]) -> None:
+        """What a restarted session did FIRST: the first call, and the first write.
+
+        The question this exists to answer is whether a restarted agent
+        continues the work or switches. Nothing measured that before - the log
+        recorded that a restart happened and nothing about what followed.
+
+        ``first_write`` watches EVERY tool that can change a file, not just the
+        two file tools. ``write_file`` writes text only (``path.write_text``),
+        so the workbook replaced on 2026-12-03 cannot have come from it: it
+        came from a script run through ``command``. A field watching only
+        write_file/edit_file would have missed the one case it exists for.
+
+        Both are logged once per restart; the probe is dropped when both are
+        known. A read-only session logs ``first_action`` and no ``first_write``,
+        which is itself the answer.
+        """
+        probe = self._restart_probe
+        if probe is None or not tool_calls:
+            return
+        if not probe["action"]:
+            probe["action"] = True
+            name, target = _tool_target(tool_calls[0])
+            if is_debug_enabled():
+                log_tps_event(
+                    "first_action", {"tool": name, "target": target}
+                )
+        if not probe["write"]:
+            for call in tool_calls:
+                name, target = _tool_target(call)
+                if name in MUTATING_TOOLS:
+                    probe["write"] = True
+                    if is_debug_enabled():
+                        log_tps_event(
+                            "first_write", {"tool": name, "target": target}
+                        )
+                    break
+        if probe["action"] and probe["write"]:
+            self._restart_probe = None
 
     def _goal_ticket_counts(self) -> tuple[int, int, bool]:
         """(unblocked, blocked, has_record) from the current-truth record."""
@@ -2639,7 +3122,7 @@ class Agent:
             if self.messages[j].get("role") == "assistant":
                 end = j
                 break
-        del self.messages[start:end + 1]
+        del self.messages[start : end + 1]
 
     async def _goal_ask(self) -> None:
         """Ask the progress question as its own turn.
@@ -2673,6 +3156,14 @@ class Agent:
                     # line in the log, not an invisible assumption.
                     "for_user_source": for_user_source,
                     "for_user_source_age_s": heading_age_seconds(for_user_source),
+                    # The same items go into this question, and the same
+                    # staleness argument applies to them - but the QUESTION's
+                    # text is left alone: its preamble is mechanical and the
+                    # grind's parse reads it. Logged here because this event
+                    # fires with truth_index on OR off, unlike tps_truth_seed.
+                    "for_user_record_moved": (
+                        self.durable_records.for_user_record_moved()
+                    ),
                     "question": text,
                     "goal_text": self._goal_text,
                     "goal_window_s": round(self.goal_window, 1),
@@ -3114,17 +3605,76 @@ class Agent:
         """
         self._mcp_server_configs = server_configs
 
+    def effective_mcp_server_configs(self) -> list:
+        """The MCP servers in effect for this project: config minus pins.
+
+        ``_mcp_server_configs`` stays the RAW configured list on purpose - the
+        /mcp listing and the configure panel must show every configured
+        server, including the ones pinned off. This is the filtered view, and
+        it is what the manager is built from.
+        """
+        from agent13.config import get_config, effective_mcp_servers
+        from agent13.pins import get_mcp_pins
+
+        return effective_mcp_servers(get_config(), get_mcp_pins())
+
+    def mark_tool_config_dirty(self) -> None:
+        """Ask for an MCP/tool re-apply at the next user turn.
+
+        Deliberately NOT applied at call time: swapping the tool list under a
+        running turn would change the request the model is already answering,
+        and a pin write usually arrives while nothing is running anyway.
+        """
+        self._tool_config_dirty = True
+
+    @property
+    def tool_config_dirty(self) -> bool:
+        """True while a pin change is waiting for the next user turn.
+
+        Read by the front-ends, which must SAY so: between the write and the
+        apply the tool list on screen is a turn out of date, and a newly
+        enabled MCP server's tools are not offered yet.
+        """
+        return self._tool_config_dirty
+
     async def _ensure_mcp(self):
         """Ensure MCP manager is created (does not connect to servers).
 
+        Built from the EFFECTIVE set, so the project pins gate the startup
+        auto-connect and /mcp connect as well as the listing.
+
         Returns:
-            MCPManager instance or None if no servers configured
+            MCPManager instance or None if no servers are in effect
         """
-        if self._mcp is None and self._mcp_server_configs:
+        effective = self.effective_mcp_server_configs()
+        if self._mcp is None and effective:
             MCPManager = _get_mcp_manager_class()
-            self._mcp = MCPManager(self._mcp_server_configs)
+            self._mcp = MCPManager(effective)
             self._mcp.set_event_callback(self._emit_mcp_event)
         return self._mcp
+
+    async def _apply_tool_config_changes(self) -> None:
+        """Reconnect MCP and rebuild the tool list, once, at a turn boundary.
+
+        Disconnect-all, then reconnect the effective set. The MCP tool schemas
+        are merged into the request at call time (``get_all_tools``), so the
+        reconnect is what refreshes them; ``self.tools`` is BUILT-IN tools
+        only, so ``_rebuild_tools`` cannot drop MCP tools.
+
+        Cost, accepted by the user: the tool block sits at the front of the
+        request, so the turn that applies a change is a full re-prompt (the
+        provider's prefix cache is invalidated).
+        """
+        await self.disconnect_mcp()
+        self._mcp = None  # so _ensure_mcp rebuilds from the effective set
+        mcp = await self._ensure_mcp()
+        if mcp:
+            try:
+                await mcp.connect_all()
+            except Exception as e:
+                log_error(e, {"context": "apply_tool_config_mcp_reconnect"})
+        self._rebuild_tools()
+        self._tool_config_dirty = False
 
     async def _emit_mcp_event(self, event: AgentEvent, data: AgentEventData) -> None:
         """Emit MCP events to registered handlers."""
@@ -3155,18 +3705,21 @@ class Agent:
         """
         from agent13.tools import apply_tool_filter
         from agent13.config import get_config
+        from agent13.pins import get_tool_pins
 
         config = get_config()
         enabled = config.enabled_tools
         disabled = config.disabled_tools
+        pins = get_tool_pins()
 
         all_tools = list(self.tools)  # Start with built-in tools (already filtered)
         mcp = await self._ensure_mcp()
         if mcp:
             for tool_schema in mcp.get_openai_tools():
                 tool_name = tool_schema.get("function", {}).get("name", "")
-                # Apply global config filter to MCP tools
-                if not apply_tool_filter(tool_name, enabled, disabled):
+                # Apply the global config filter (and this project's pins) to
+                # MCP tools
+                if not apply_tool_filter(tool_name, enabled, disabled, pins):
                     continue
                 all_tools.append(tool_schema)
         return all_tools
@@ -3418,6 +3971,10 @@ class Agent:
                 # arriving mid-task does not reset it - and the wrap-up/chain
                 # restarts inside this turn never pass through a frozen clock.
                 self.task_clock.start()
+                # A pin change (/mcp on|off|reset, the configure panel)
+                # applies HERE - the first user turn after it, never mid-turn.
+                if self._tool_config_dirty:
+                    await self._apply_tool_config_changes()
                 # Retrospective compaction: journal was off during the previous
                 # turn, but user has now turned it on. Apply compaction now so
                 # the tool calls get summarized before the new turn starts.
@@ -3458,8 +4015,27 @@ class Agent:
                     message["goal_question"] = True
                 self.messages.append(message)
 
-                # Process with LLM (may include multiple tool call rounds)
-                await self._llm_turn(_polite_acquired=_polite_acquired)
+                # Process with LLM (may include multiple tool call rounds).
+                # Goal questions are machinery - the effort override is a
+                # user-turn concept and never applies to them.
+                effort = (
+                    None
+                    if item.kind == "goal_question"
+                    else self._resolve_reasoning_effort(item)
+                )
+                # A `?` one-shot may name a model VARIANT instead of a level
+                # ("/reasoning quick :nothink"): resolve it to a model name for
+                # this turn, or None to fall back to the level above.
+                model_override = (
+                    None
+                    if item.kind == "goal_question"
+                    else self._resolve_model_override(item)
+                )
+                await self._llm_turn(
+                    _polite_acquired=_polite_acquired,
+                    reasoning_effort=effort,
+                    model_override=model_override,
+                )
 
                 # Auto-context: the threshold was hit mid-turn. Run the pending
                 # wrap-up (report_and_compact), compact, then either restart the
@@ -3620,7 +4196,12 @@ class Agent:
             # Best effort - the pool (if any) is simply left as-is.
             pass
 
-    async def _llm_turn(self, _polite_acquired: bool = False) -> None:
+    async def _llm_turn(
+        self,
+        _polite_acquired: bool = False,
+        reasoning_effort: str | None = None,
+        model_override: str | None = None,
+    ) -> None:
         """Execute one LLM turn (may include multiple tool call rounds).
 
         A turn continues until the LLM responds without tool calls.
@@ -3631,10 +4212,28 @@ class Agent:
                 If True, the lock is released after each LLM stream (before
                 tool execution) and re-acquired before the next stream. This
                 frees the GPU for other agents during long-running tools.
+            reasoning_effort: Optional reasoning_effort request parameter for
+                USER turns. System turns (wrap-up, compaction, goal questions)
+                omit it - their callers pass nothing and the default None
+                sends no parameter.
+            model_override: Optional model name for THIS turn's calls (a
+                resolved `?` variant, eg "...:nothink"). None = self.model.
+                The variant carries its own template, so reasoning_effort is
+                None whenever this is set.
         """
         self._jit_repair_loaded_turn()
         if is_debug_enabled():
             log_tps_event("agent_llm_turn_start", {"note": "Starting new LLM turn"})
+        # Bound OUTSIDE the try, and outside the attempt loop below (which
+        # resets them per attempt), for two reasons: the error handler asks
+        # "did THIS attempt emit anything?" - it must be answerable even when
+        # the failure landed before the loop reset them - and the retry budget
+        # must survive a retry, while the per-attempt state must not.
+        content = ""
+        reasoning = ""
+        tool_calls = None
+        _started_tool_ids: set = set()
+        _api_retries = 0
         while self._running:
             try:
                 # Polite mode: acquire the lock before each LLM stream (GPU).
@@ -3697,6 +4296,8 @@ class Agent:
                     async for event_type, data in self._stream_and_emit(
                         self.messages,
                         source="assistant",
+                        reasoning_effort=reasoning_effort,
+                        model_override=model_override,
                     ):
                         if event_type == "content":
                             content += data
@@ -3882,6 +4483,10 @@ class Agent:
                     # A tool-calls round is a clean completion: it breaks the
                     # consecutive-degenerate-ends streak (plan decision 3).
                     self._degenerate_streak = 0
+                    # If a restart just happened, this is what it did first.
+                    # The parsed calls are in hand here, which is why the
+                    # probe hangs off this site.
+                    self._probe_first_actions(tool_calls)
                     if is_debug_enabled():
                         log_tps_event(
                             "agent_tool_calls_detected",
@@ -4099,8 +4704,54 @@ class Agent:
                     await self._set_status(AgentStatus.WAITING)
                     continue
 
-                # Check for tool calls in reasoning content (Qwen workaround)
-                reasoning_tool_calls = detect_tool_calls_in_reasoning(reasoning)
+                # Tool calls the model wrote into its REASONING field instead
+                # of the standard tool_calls (the Qwen workaround). Gated,
+                # because the heuristic can turn a model merely DISCUSSING a
+                # tool into a real call - the misfire we caught executed
+                # `command` with no arguments at all.
+                #
+                # EXECUTING is strictly opt-in: only the exact value
+                # "execute" runs anything, so an unrecognised value can never
+                # fall through to the dangerous end of the switch.
+                #   off     - do not even scan
+                #   notify  - say so, but never execute. Falls through as a
+                #             normal stop: nothing ran, so there is no tool
+                #             round to continue.
+                #   execute - detect, strip and run them
+                mode = self.tool_calls_in_reasoning
+                scanning = mode in ("notify", "execute")
+                executing = mode == "execute"
+                reasoning_tool_calls = (
+                    detect_tool_calls_in_reasoning(reasoning) if scanning else None
+                )
+
+                if reasoning_tool_calls and not executing:
+                    if is_debug_enabled():
+                        log_tps_event(
+                            "agent_tool_calls_in_reasoning_detected",
+                            {
+                                "tool_count": len(reasoning_tool_calls),
+                                "tool_names": [
+                                    tc.get("name") for tc in reasoning_tool_calls
+                                ],
+                                "mode": "notify",
+                            },
+                        )
+                    names = ", ".join(str(tc.get("name")) for tc in reasoning_tool_calls)
+                    await self.emit(
+                        AgentEvent.NOTIFICATION,
+                        {
+                            "message": (
+                                f"\u26a0\ufe0f  Tool calls in reasoning field: {names} "
+                                "- NOT executing (/tool-calls-in-reasoning execute "
+                                "to run them)"
+                            ),
+                            "duration": REASONING_TOOL_CALL_NOTIFICATION_DURATION,
+                            "level": "warning",
+                        },
+                    )
+                    # Report only: leave it as a normal stop with no tool round.
+                    reasoning_tool_calls = None
 
                 if reasoning_tool_calls:
                     # Same streak reset as the structured tool-calls branch:
@@ -4308,6 +4959,59 @@ class Agent:
                 # Categorize the error for better user feedback
                 llm_error = categorize_error(e) if not isinstance(e, LLMError) else e
                 log_error(e, {"context": "llm_turn"})
+
+                # Did THIS attempt put anything in front of the user? Content
+                # already shown cannot be un-shown, so a re-issue would append
+                # a second answer underneath a partial one. A started tool call
+                # counts too: its widget is already in the chat.
+                emitted = bool(
+                    content or reasoning or tool_calls or _started_tool_ids
+                )
+
+                # A TRANSIENT refusal is retried, not turned into a normal turn
+                # end. Re-entering the turn loop re-issues the SAME request
+                # with the SAME history; tool execution lives after the stream
+                # and is driven by the per-attempt `tool_calls`, so nothing
+                # re-runs. Only safe while this attempt emitted nothing.
+                if (
+                    not emitted
+                    and _api_retries < _MAX_API_RETRIES
+                    and self._running
+                    and is_transient_backend_error(e)
+                ):
+                    _api_retries += 1
+                    delay = _API_RETRY_BACKOFF[
+                        min(_api_retries, len(_API_RETRY_BACKOFF)) - 1
+                    ]
+                    if is_debug_enabled():
+                        log_tps_event(
+                            "agent_api_retry",
+                            {
+                                "attempt": _api_retries,
+                                "max": _MAX_API_RETRIES,
+                                "error_type": llm_error.error_type,
+                                "status": getattr(e, "status_code", None),
+                                "delay": delay,
+                            },
+                        )
+                    # Say so out loud: the wait can be 45s, and a session that
+                    # looks hung is what this whole change is about.
+                    await self.emit(
+                        AgentEvent.NOTIFICATION,
+                        {
+                            "message": (
+                                f"Backend error ({llm_error.error_type}) - "
+                                f"retrying in {delay}s "
+                                f"(attempt {_api_retries}/{_MAX_API_RETRIES})"
+                            ),
+                            "level": "warning",
+                        },
+                    )
+                    # Interruptible: ESC cancels the task, and /stop clears
+                    # _running, which the loop head then honours.
+                    await asyncio.sleep(delay)
+                    continue
+
                 await self.emit(
                     AgentEvent.ERROR,
                     {
@@ -4316,6 +5020,36 @@ class Agent:
                         "exception": e,
                     },
                 )
+
+                # PARK instead of ending the turn as if it had completed. Two
+                # shapes land here: retries exhausted or output already
+                # delivered (transient), and the SDK's mid-stream APIError,
+                # which the backend says must not be replayed at all. This is
+                # the empty-stream exhaustion path's shape, and it converges on
+                # the same /resume machinery: the dangling user message stays
+                # in history and the resume re-runs the turn from it.
+                if is_transient_backend_error(e) or is_unrecoverable_stream_error(e):
+                    if is_debug_enabled():
+                        log_tps_event(
+                            "agent_api_error_parked",
+                            {
+                                "error_type": llm_error.error_type,
+                                "attempts": _api_retries,
+                                "emitted": emitted,
+                                "note": "turn paused, use /resume to retry",
+                            },
+                        )
+                    await self.emit(
+                        AgentEvent.NOTIFICATION,
+                        {
+                            "message": (
+                                f"Backend error ({llm_error.error_type}) - "
+                                "turn paused, use /resume to retry"
+                            ),
+                            "level": "warning",
+                        },
+                    )
+                    self.mark_incomplete_turn(True)
 
                 break
 
@@ -4535,8 +5269,29 @@ class Agent:
             # runs a turn holding a lock it no longer tracks - nothing then
             # releases it, because every release guard tests
             # `polite_lock is not None`.
-            cancel_check=lambda: self._polite_generation != generation,
+            #
+            # So must the item leaving the queue (/delete q): the wait has
+            # nothing left to wait FOR.
+            cancel_check=lambda: (
+                self._polite_generation != generation
+                or self._polite_waited_item_is_gone()
+            ),
         )
+
+    def _polite_waited_item_is_gone(self) -> bool:
+        """True when the item a lock wait is FOR has left the queue.
+
+        ``/delete q`` during a polite wait used to leave the wait running:
+        the deletion was only noticed AFTER the lock was finally won, so the
+        "wait: Ns" overlay and the status bar stayed up for as long as the
+        other agent held the lock, for work that no longer existed.
+
+        False when no wait names an item - a mid-turn wait (a wrap-up
+        re-acquiring the lock) has no queue item behind it and must not be
+        cancelled by this.
+        """
+        item = self._polite_wait_item
+        return item is not None and item not in self.queue.items
 
     def _model_base_name(self) -> str:
         """Base model name for the polite lock key.
@@ -4594,6 +5349,7 @@ class Agent:
         """
         from agent13.tools import get_filtered_tools
         from agent13.config import get_config
+        from agent13.pins import get_tool_pins
 
         config = get_config()
         self.tools = get_filtered_tools(
@@ -4601,6 +5357,7 @@ class Agent:
             skills=self._skills_mode,
             enabled_tools=config.enabled_tools or None,
             disabled_tools=config.disabled_tools or None,
+            tool_pins=get_tool_pins(),
         )
 
     def clear_messages(self) -> int:

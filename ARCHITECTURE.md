@@ -371,6 +371,40 @@ Yields tuples of `(event_type, data)` as they occur:
 | `"tool_calls_complete"` | `{"tool_calls": [...]}`                                                 | All tool calls fully accumulated            |
 | `"token_usage"`         | `{"prompt_tokens": ..., "completion_tokens": ..., "total_tokens": ...}` | Usage stats from final chunk                |
 
+All four request builders (`stream_response`, `stream_response_complete`,
+`get_initial_response`, `stream_response_with_tools`) accept an optional
+`reasoning_effort` kwarg, sent as the request's `reasoning_effort` parameter
+when set. The Agent resolves it per turn: the item's one-shot override (`?`
+prefix, stored on the queue item) beats the session level (`/reasoning
+<level>`, persisted in saves and pinnable per project), and "off" sends
+nothing. System turns - the wrap-up, compaction, journal reflection and goal
+questions - omit the parameter entirely. When a stream sent "none" and
+reasoning content arrives anyway, `_stream_and_emit` sets
+`reasoning_none_ignored` once; the front-ends surface it as a warning.
+
+### Tool Calls in Reasoning
+
+`detect_tool_calls_in_reasoning` (`agent13/llm.py`) looks for tool calls a model
+wrote into its **reasoning** text instead of the standard `tool_calls` field:
+XML-ish `<function=name>` / `<parameter name=...>`, or JSON carrying `"tool"` /
+`"function"` keys. It exists because some models do this. The patterns are
+deliberately loose, so it can also match a model merely *discussing* a tool.
+
+The gate is `Agent.tool_calls_in_reasoning` - `off` (do not scan), `notify`
+(detect and warn, never execute - the default) or `execute` (detect, strip the
+tool call out of the reasoning, and run it). It is read once per LLM round in
+`Agent._llm_turn`, and written so that EXECUTING is opt-in: only the exact value
+`execute` runs anything, so an unrecognised value degrades to the safe end
+rather than executing.
+
+`notify` deliberately does not become a tool round. Nothing ran, so there is no
+result to feed back, and the turn ends as a normal stop - which is also why it
+must not reset the degeneration streak the way the execute path does.
+
+Resolution is the usual three layers (CLI flag > per-project pin > `[context]`
+config) through `cli._resolve_setting`; the allowed values live once, in
+`agent13/config.py`.
+
 ### Error Handling
 
 LLM errors are categorized into specific types:
@@ -890,6 +924,11 @@ The subsystem that lets the agent work across sessions and in unattended mode. F
 - `agent13/truth_select.py` - the seed's selector: scores topics against the incoming query and loads what fits the budget, never the whole file
 - `agent13/handoff.py` - the machine-readable closing block of a wrap-up (what to load next session, what is unresolved for the user)
 - `agent13/goal.py` - pure rules for the goal window: duration parsing, ticket classification, the progress question and its answer
+
+> Deep reference: `docs_archive/chain_system.html` - the threshold, the two
+> restart mechanisms, the nudge, the goal window, the prompts, and the
+> history behind each choice. This section is the summary; that document
+> is the mechanism.
 
 ### The wrap-up turn
 

@@ -143,6 +143,29 @@ def b_block(journal_entry: str) -> str:
     return rest
 
 
+def b_block_owner(journal_entry: str) -> str:
+    """Whose turn the entry's ``b.`` block says it is: ``"user"`` or ``"agent"``.
+
+    The tag is ``(USER)`` or ``(AGENT)`` in the block's HEADING line, and only
+    there - a ``(USER)`` quoted in a bullet below the heading is prose, not the
+    tag. Anything unrecognised (no b. block, no tag, a typo, a heading written
+    some other way) is ``"agent"``, which is the default that leaves every
+    entry already in every journal behaving exactly as it does today.
+
+    Why the tag exists (measured 2026-12-03, the Edison case): the restart's
+    hint tells the agent to work the top ticket in section 6, and when the real
+    next action was the USER's, the agent resolved that conflict by finding
+    work it could do alone - it replaced a workbook the user was testing. The
+    record knew; the hint contradicted it. The tag is what lets the harness
+    choose a hint that does not contradict the record.
+    """
+    block = b_block(journal_entry)
+    if not block:
+        return "agent"
+    heading = block.split("\n", 1)[0].upper()
+    return "user" if "(USER)" in heading else "agent"
+
+
 def build_query(journal_entry: str, truth: str) -> str:
     """The b. block unioned with the rank-1 ticket bullet.
 

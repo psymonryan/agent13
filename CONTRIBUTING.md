@@ -19,6 +19,24 @@ This project is developed with AI assistance. Merging external PRs creates merge
 - **Feature requests with a use case** - why would this be useful?
 - **Real-world usage feedback** - how are you using agent13? What could be better?
 
+## Dependencies
+
+The shipped wheel pins its **entire runtime dependency closure** to the exact versions in `uv.lock`, so an install gets the set CI tested rather than whatever happens to be latest that day. Release 0.7.0 floated 9 names and left `httpx2` (openai's transport) unpinned; it moved to a breaking version four days after the release and every fresh install died at startup while the suite stayed green.
+
+`utils/pin_deps.py` owns that list. Only two things are hand-maintained:
+
+- `[tool.agent13] roots` in `pyproject.toml` - what agent13 imports, plus any transitive we pin on purpose (`httpx2` is one). Add `==x.y.z` to a root to hold it still across an upgrade; a bare name is free to move.
+- nothing else. `[project.dependencies]` is generated - never edit it by hand.
+
+| I want to | run |
+| --- | --- |
+| check the pins are current | `uv run --frozen utils/pin_deps.py --check` |
+| regenerate after the lock changed | `uv run utils/pin_deps.py` |
+| upgrade the closure | `uv run utils/pin_deps.py --upgrade` |
+| add or remove a dependency | edit `roots`, then `--upgrade` |
+
+`--check` must keep `--frozen`: a bare `uv run` updates `uv.lock` to match `pyproject.toml` *before* the script starts, so a hand-edited pin would rewrite the lock and then agree with itself. `./release.sh` runs the check before every release, and the release workflow installs the built wheel in a clean venv and starts it, so a dependency that cannot run is caught before a user finds it.
+
 ## Getting Started
 
 1. Check existing issues - your idea might already be there

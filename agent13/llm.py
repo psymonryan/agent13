@@ -1,6 +1,7 @@
 """LLM helpers for streaming and tool calls."""
 
 import datetime
+import importlib
 import json
 import re
 from pathlib import Path
@@ -11,6 +12,7 @@ from openai.types.chat import ChatCompletionMessage
 from openai import (
     APIError,
     APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     RateLimitError,
     AuthenticationError,
@@ -106,6 +108,40 @@ class ModelError(LLMError):
         super().__init__(message, "model", original_error)
 
 
+def _transport_error_types() -> tuple:
+    """The transport exception classes the OPENAI SDK actually raises.
+
+    A connection that dies MID-stream surfaces as a raw transport error, not
+    as an ``openai.APIError``: the SDK wraps errors raised while *sending* the
+    request, but a body that dies during iteration propagates out of its
+    stream reader unchanged. Measured 2026-12-01 against a truncated SSE body:
+    ``httpx2.ReadError`` (a ``TransportError``), which no openai class covers.
+
+    Which HTTP library that is, is the SDK's business - openai 3.x imports
+    ``httpx2``, older releases ``httpx`` - so ask the SDK first and fall back
+    to whatever is importable, rather than hard-coding one name.
+    """
+    try:
+        from openai import _base_client
+
+        for attr in ("httpx2", "httpx"):
+            module = getattr(_base_client, attr, None)
+            if module is not None and hasattr(module, "TransportError"):
+                return (module.TransportError, module.TimeoutException)
+    except Exception:
+        pass
+    for name in ("httpx2", "httpx"):
+        try:
+            module = importlib.import_module(name)
+            return (module.TransportError, module.TimeoutException)
+        except Exception:
+            continue
+    return ()
+
+
+_TRANSPORT_ERRORS = _transport_error_types()
+
+
 def categorize_error(error: Exception) -> LLMError:
     """Categorize an OpenAI exception into our error types.
 
@@ -130,6 +166,12 @@ def categorize_error(error: Exception) -> LLMError:
             f"Network error: {error.message if hasattr(error, 'message') else str(error)}",
             error,
         )
+    elif _TRANSPORT_ERRORS and isinstance(error, _TRANSPORT_ERRORS):
+        # A connection that died MID-stream, straight out of the SDK's stream
+        # reader - no openai class covers it, so it used to be reported as
+        # "Unexpected error: " with an empty message (the transport exception
+        # often has none). Name the class instead.
+        return NetworkError(f"Connection error ({type(error).__name__})", error)
     elif isinstance(error, AuthenticationError):
         return APIKeyError("Authentication failed. Check your API key.", error)
     elif isinstance(error, PermissionDeniedError):
@@ -159,6 +201,48 @@ def categorize_error(error: Exception) -> LLMError:
         return LLMError(f"Unexpected error: {str(error)}", "unknown", error)
 
 
+def is_transient_backend_error(error: Exception) -> bool:
+    """Is this failure worth re-issuing the SAME request for?
+
+    The classification is on the RAW exception, deliberately NOT on
+    ``categorize_error``'s result: that function has no branch for a 5xx, so
+    an ``InternalServerError`` (507, "would exceed the dynamic memory
+    ceiling") falls through to its ``APIError`` catch-all and becomes the same
+    plain ``LLMError``/``"api"`` as the mid-stream failure below. Only the raw
+    exception still tells them apart, and they need opposite treatment.
+
+    Transient = the backend refused or dropped the request for a reason that
+    may not hold a moment later: a 5xx (a memory ceiling that clears when
+    another model unloads), a dropped connection, a timeout, a rate limit.
+    """
+    if isinstance(error, (APIConnectionError, APITimeoutError, RateLimitError)):
+        return True
+    if _TRANSPORT_ERRORS and isinstance(error, _TRANSPORT_ERRORS):
+        return True
+    if isinstance(error, APIStatusError):
+        return error.status_code >= 500
+    return False
+
+
+def is_unrecoverable_stream_error(error: Exception) -> bool:
+    """Is this the SDK's mid-stream failure - a plain ``APIError``?
+
+    Some backends report a failure INSIDE the response body rather than as an
+    HTTP status, so there is nothing to classify by status: the SDK's stream
+    reader raises the BASE ``APIError`` from ``openai/_streaming.py``.
+    Observed 2026-11-29 (agent13 coder session, mid-generation): "Model output
+    contains an unrecoverable tool call. Previously delivered tool calls must
+    not be executed again on retry." - it killed a turn 18 s in, and the user's
+    instruction stopped mid-task.
+
+    Re-issuing that request is exactly what the server refused, so it must
+    NEVER be retried; it parks so the user can resume (or rephrase) instead.
+    """
+    if isinstance(error, (APIConnectionError, APITimeoutError, APIStatusError)):
+        return False
+    return isinstance(error, APIError)
+
+
 async def stream_response(
     client: AsyncOpenAI,
     model: str,
@@ -167,11 +251,17 @@ async def stream_response(
     response_format: dict = None,
     session_date: str | None = None,
     session_started_at: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> AsyncGenerator[tuple[str, str], None]:
     """Stream a response from the model.
 
     Yields tuples of (token_type, content) where token_type is either
     "content" or "reasoning".
+
+    Args:
+        reasoning_effort: Optional reasoning_effort request parameter
+            (e.g. "none", "low", "high"). None sends nothing - the model
+            name's own suffix convention governs.
 
     Args:
         client: AsyncOpenAI client
@@ -192,6 +282,9 @@ async def stream_response(
 
     if response_format:
         api_params["response_format"] = response_format
+
+    if reasoning_effort:
+        api_params["reasoning_effort"] = reasoning_effort
 
     # Log API request with structural fingerprint
     api_messages_built = build_messages_with_system(
@@ -240,6 +333,7 @@ async def stream_response_complete(
     response_format: dict = None,
     session_date: str | None = None,
     session_started_at: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, str]:
     """Stream a response and return the complete content and reasoning.
 
@@ -264,6 +358,7 @@ async def stream_response_complete(
         response_format,
         session_date,
         session_started_at,
+        reasoning_effort,
     ):
         if token_type == "content":
             content += token
@@ -281,6 +376,7 @@ async def get_initial_response(
     tools: list[dict] = None,
     session_date: str | None = None,
     session_started_at: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[ChatCompletionMessage, dict | None]:
     """Get initial response from model (non-streaming).
 
@@ -307,6 +403,9 @@ async def get_initial_response(
     if tools:
         params["tools"] = tools
         params["tool_choice"] = "auto"
+
+    if reasoning_effort:
+        params["reasoning_effort"] = reasoning_effort
 
     # Log API request
     log_api_request(model, len(messages), len(tools) if tools else 0, {"stream": False})
@@ -376,7 +475,9 @@ def build_messages_with_system(
     else:
         started = session_date or datetime.date.today().isoformat()
     cwd = str(Path.cwd())
-    system_prompt = f"Session started {started}\nWorking directory: {cwd}\n\n{system_prompt}"
+    system_prompt = (
+        f"Session started {started}\nWorking directory: {cwd}\n\n{system_prompt}"
+    )
 
     # Append cached AGENTS.md content if available
     if _AGENTS_MD_CACHE:
@@ -386,8 +487,7 @@ def build_messages_with_system(
     # (e.g. "interrupt"/"injected" are local flags for turn-boundary logic,
     # not API fields)
     clean_messages = [
-        {k: v for k, v in msg.items() if k not in LOCAL_MSG_KEYS}
-        for msg in messages
+        {k: v for k, v in msg.items() if k not in LOCAL_MSG_KEYS} for msg in messages
     ]
 
     return [{"role": "system", "content": system_prompt}] + clean_messages
@@ -585,6 +685,7 @@ async def stream_response_with_tools(
     tool_choice: str = "auto",
     session_date: str | None = None,
     session_started_at: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> AsyncGenerator[tuple[str, str | dict], None]:
     """Stream a response from the model, handling tool calls.
 
@@ -623,6 +724,9 @@ async def stream_response_with_tools(
     if tools:
         api_params["tools"] = tools
         api_params["tool_choice"] = tool_choice
+
+    if reasoning_effort:
+        api_params["reasoning_effort"] = reasoning_effort
 
     # Log API request with structural fingerprint for cache analysis
     # Role sequence and tool name list reveal if prompt structure changes
@@ -748,12 +852,22 @@ async def stream_response_with_tools(
 
     # Yield token usage if available (from stream_options: include_usage)
     if last_chunk is not None and hasattr(last_chunk, "usage") and last_chunk.usage:
+        usage = last_chunk.usage
+        # Prefix-cache reuse, when the server reports it (oMLX/llama.cpp do):
+        # the decisive number for "did this request reprocess the prompt?" -
+        # a cache miss on a big context costs minutes of prefill. Toggling
+        # reasoning_effort breaks the whole prefix, and so does the FIRST
+        # switch to a model VARIANT (eg :nothink) in a session - measured
+        # 2026-12-07: cached_tokens 0, TTFT 449 s on 210,719 tokens; each
+        # lineage stays warm only once it has been used. None when absent.
+        _details = getattr(usage, "prompt_tokens_details", None)
         yield (
             "token_usage",
             {
-                "prompt_tokens": last_chunk.usage.prompt_tokens,
-                "completion_tokens": last_chunk.usage.completion_tokens,
-                "total_tokens": last_chunk.usage.total_tokens,
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                "cached_tokens": getattr(_details, "cached_tokens", None),
             },
         )
 

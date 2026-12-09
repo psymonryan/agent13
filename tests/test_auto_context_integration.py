@@ -24,7 +24,7 @@ import pytest
 import pytest_httpserver
 from werkzeug import Request, Response
 
-from .helpers import spawn_process
+from .helpers import path_matches, spawn_process
 from .mock_llm_helpers import make_models_handler
 
 # Needles identifying the auto-context injections on the wire.
@@ -699,8 +699,8 @@ class TestDurableRecordPointerIntegration:
             assert any("Mock compact summary 6" in s for s in summaries)
             summary = next(s for s in summaries if "Mock compact summary 6" in s)
             assert "Durable record (focus pointer):" in summary
-            assert journal_path in summary
-            assert truth_path in summary
+            assert path_matches(journal_path, summary)
+            assert path_matches(truth_path, summary)
             assert "work queue (top unblocked ticket first)" in summary
             assert "LAST entry holds the state at handoff" in summary
         finally:

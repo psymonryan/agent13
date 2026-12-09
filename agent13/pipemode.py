@@ -17,6 +17,7 @@ import uuid
 from typing import Optional
 
 from agent13.durable_records import startup_focus
+from agent13.pins import get_tool_pins
 from agent13 import (
     Agent,
     AgentEvent,
@@ -108,6 +109,7 @@ async def run_pipe_mode(
     system_prompt: Optional[str] = None,
     journal_mode: bool = False,
     remove_reasoning: bool = False,
+    tool_calls_in_reasoning: str = "notify",
     devel_mode: bool = False,
     skills_mode: bool = False,
     skill_manager=None,
@@ -152,9 +154,11 @@ async def run_pipe_mode(
             skills=skills_mode,
             enabled_tools=config.enabled_tools or None,
             disabled_tools=config.disabled_tools or None,
+            tool_pins=get_tool_pins(),
         ),
         execute_tool=execute_tool,
         remove_reasoning=remove_reasoning,
+        tool_calls_in_reasoning=tool_calls_in_reasoning,
         devel_mode=devel_mode,
         skills_mode=skills_mode,
         journal_mode=journal_mode,

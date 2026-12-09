@@ -14,7 +14,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent13 import Agent, AgentEvent
-from agent13.core import StopReason
+from agent13.core import PauseState, StopReason
+from agent13.polite import PolitePauseRequested
 from agent13.persistence import save_context, load_context, get_auto_save_path
 
 
@@ -29,6 +30,73 @@ def make_agent():
 # =============================================================================
 # Fix 1: stop() reason plumbing
 # =============================================================================
+
+
+class _CountingPauseLock:
+    """acquire() raises PolitePauseRequested the first N times, then hands
+    the lock over. Counts calls, so a retry loop is visible as calls > 1
+    (and the test can never hang: the loop always terminates)."""
+
+    def __init__(self, pause_times=5):
+        self.calls = 0
+        self._pause_times = pause_times
+
+    async def acquire(self):
+        self.calls += 1
+        if self.calls <= self._pause_times:
+            raise PolitePauseRequested()
+        return None
+
+
+class TestStopDuringPolitePauseWait:
+    """A /quit while paused inside a polite lock wait must not spin.
+
+    stop() sets _pause_event so a paused run() can exit, but it leaves
+    _pause_state at PAUSED. The polite retry loop re-entered acquire(),
+    which raised PolitePauseRequested again at once (the pause event is
+    still set, so _wait_if_paused returns immediately) - and no await in
+    that cycle yields, so the loop spun at 100% CPU with the event loop
+    starved. Observed live 2026-11-28: the main thread sat in
+    _acquire_polite -> emit -> TUI on_polite_wait_ended -> update_status,
+    and /quit never completed.
+    """
+
+    @pytest.mark.asyncio
+    async def test_stop_while_paused_abandons_the_polite_wait(self):
+        agent = make_agent()
+        lock = _CountingPauseLock(pause_times=5)
+        agent.polite_lock = lock
+        # Mid-run, genuinely paused inside the polite wait: the pause event
+        # is CLEARED, so _wait_if_paused blocks (no spin yet).
+        agent._running = True
+        agent._pause_state = PauseState.PAUSED
+        agent._pause_event.clear()
+
+        # The /quit: stop() sets _stop_event and _pause_event (to unblock a
+        # paused run()) but leaves _pause_state at PAUSED.
+        agent.stop(StopReason.QUIT)
+        assert agent._pause_state == PauseState.PAUSED  # the precondition
+
+        result = await agent._acquire_polite()
+
+        assert result is None
+        # ONE attempt: the loop must not retry once we are stopping.
+        assert lock.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_resume_during_a_polite_wait_still_retries(self):
+        """Control: a genuine resume must still re-enter acquire()."""
+        agent = make_agent()
+        lock = _CountingPauseLock(pause_times=1)
+        agent.polite_lock = lock
+        agent._pause_state = PauseState.PAUSED
+        agent._pause_event.set()  # resume() unblocked the wait
+        agent._running = True
+
+        result = await agent._acquire_polite()
+
+        assert result is lock
+        assert lock.calls == 2
 
 
 class TestStopReason:
@@ -306,6 +374,7 @@ class TestJITRepair:
             tool_choice=None,
             session_date=None,
             session_started_at=None,
+            reasoning_effort=None,
         ):
             seen["messages"] = [dict(m) for m in messages]
             seen["tool_choice"] = tool_choice
@@ -374,6 +443,7 @@ class TestJITRepair:
             tool_choice=None,
             session_date=None,
             session_started_at=None,
+            reasoning_effort=None,
         ):
             seen["messages"] = [dict(m) for m in messages]
             yield "content", "ok"
@@ -419,6 +489,7 @@ class TestJITRepair:
             tool_choice=None,
             session_date=None,
             session_started_at=None,
+            reasoning_effort=None,
         ):
             seen["messages"] = [dict(m) for m in messages]
             yield "content", "ok"
@@ -463,6 +534,7 @@ class TestJITRepair:
             tool_choice=None,
             session_date=None,
             session_started_at=None,
+            reasoning_effort=None,
         ):
             seen["messages"] = [dict(m) for m in messages]
             yield "content", "ok"
@@ -515,6 +587,7 @@ class TestContinueUserTail:
             tool_choice=None,
             session_date=None,
             session_started_at=None,
+            reasoning_effort=None,
         ):
             seen["messages"] = [dict(m) for m in messages]
             yield "content", "ok"

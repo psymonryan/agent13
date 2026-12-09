@@ -103,7 +103,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Install the latest release:
 
 ```bash
-uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.0/agent13-0.7.0-py3-none-any.whl
+uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.1/agent13-0.7.1-py3-none-any.whl
 ```
 
 ### Uninstall Agent13
@@ -243,6 +243,7 @@ The `Agent` constructor accepts:
 - `execute_tool: Callable` - Tool execution function (sync or async)
 - `journal_mode: bool` - Enable context compaction
 - `remove_reasoning: bool` - Strip reasoning between turns
+- `tool_calls_in_reasoning: str` - Tool calls in reasoning: `off`, `notify` (default) or `execute`
 - `devel_mode: bool` - Show devel-group tools
 
 ### Pipe Mode
@@ -306,7 +307,8 @@ Full protocol spec: `agent13-pipe-mode-spec.md`. Orchestrator usage guide: `docs
 | `--auto-context-chain N`                                  | Auto-context chain (restarts per turn) for this run                                                                                                                                                       | 3                     |
 | `--auto-context-nudge-cap N`                              | Degeneration guard: consecutive cut-off/empty outputs before the turn is stopped for this run (0 = off)                                                                                                   | from config           |
 | `--auto-save-idle N`                                      | Write the daily auto-save once after N seconds with nothing to do for this run (0 = off)                                                                                                                  | from config           |
-| `--remove-api-reasoning`                                  | Strip reasoning tokens between turns (API context, not display)                                                                                                                                           | off                   |
+| `--remove-api-reasoning`                                  | Strip reasoning tokens between turns (API context, not display); overrides the pin and `[context]` config                                                                                                 | from config/pin       |
+| `--tool-calls-in-reasoning off\|notify\|execute`          | Tool calls the model writes in its reasoning: `off` (do not scan), `report` (say so, never execute - default) or `execute`; overrides the pin and `[context]` config                                        | from config/pin       |
 | `--reasoning collapsed\|expanded`                         | Initial fold state of reasoning widgets for this run (display only)                                                                                                                                       | from config/pin       |
 | `--toolview collapsed\|expanded`                          | Initial fold state of tool call/result widgets for this run (display only)                                                                                                                                | from config/pin       |
 | `-c`, `--continue`                                        | Continue from last auto-saved session                                                                                                                                                                     | -                     |
@@ -401,8 +403,10 @@ Note: both /model and /provider can use numbered or named models and providers. 
 | ------------------------------------- | -------------------------------------------------------------- |
 | `/tool-response raw\|json`            | Toggle tool output format api request                          |
 | `/spinner fast\|slow\|off`            | Change spinner style for slow connections (eg from your phone) |
-| `/remove-api-reasoning on\|off`       | Strip reasoning between turns (API context, not display)       |
-| `/reasoning [hide\|show\|pin\|unpin]` | Fold reasoning widgets; no args shows status                   |
+| `/remove-api-reasoning on\|off\|pin\|unpin` | Strip reasoning between turns (API context, not display); no args shows status |
+| `/tool-calls-in-reasoning off\|notify\|execute\|pin\|unpin` | Tool calls the model writes in its reasoning; no args shows status. See [Tool Calls in Reasoning](#tool-calls-in-reasoning) |
+| `/reasoning [level]\|pin\|unpin\|quick [level\|:variant]` | Set back-end reasoning effort; `quick` is what `?` sends; no args shows both |
+| `/thinking [hide\|show\|pin\|unpin]`  | Fold thinking widgets; no args shows status                    |
 | `/toolview [hide\|show\|pin\|unpin]`  | Fold tool call/result widgets; no args shows status            |
 | `/bell [N\|off]`                      | Show bell threshold, or set to N seconds / off                 |
 | `/polite [N\|off]`                    | Show polite mode status, or set interval / disable             |
@@ -411,18 +415,68 @@ Note: both /model and /provider can use numbered or named models and providers. 
 
 | Command                                | Description                                   |
 | -------------------------------------- | --------------------------------------------- |
-| `/tools`                               | List active tools                             |
+| `/tools`                               | Tool usage statistics for this session        |
+| `/tools configure`                     | Choose this project's tools in a panel (TUI)  |
+| `/tools on\|off <name>`                | Pin a tool on/off for this project            |
+| `/tools reset <name>`                  | Clear the pin (inherit the config filter)     |
 | `/skills [on\|off\|list\|status]`      | Toggle the skills list, or list the skills    |
 | `/sandbox [mode]`                      | Change sandbox mode (tab-complete for modes)  |
 | `/devel [on\|off\|status\|pin\|unpin]` | Toggle devel tool visibility, pin per project |
 
+**Per-project tool pins.** The same idea as the MCP pins below, one level
+down: a tool can be switched off for this project without editing
+`enabled_tools` / `disabled_tools` in `config.toml`. `/tools configure` (TUI)
+opens a panel with one row per tool; tick the ones this project should have and
+press Enter. `/tools <tab>` lists the verbs and `/tools on <tab>` (or
+`off`/`reset`) lists the tool names. Pins are EXACT tool names - no patterns -
+and live in `~/.agent13/pins.toml` (`[tools]`).
+
+The rows are the built-in tools AND the tools of the MCP servers that are
+currently **connected** - a server's tools are only known once it connects.
+An MCP tool is named by its full URI, `mcp://<server>/<tool>`: that is the name
+the model is offered, so it is also the pin key, and
+`/tools off mcp://windows/read_file` writes exactly that string. Completion
+matches the part after `mcp://` too, so `/tools off web<tab>` finds
+`mcp://web_research/web_search`.
+
+Each row names who decided: `on (default)`, `off (global)` (the config filter
+excludes it everywhere), `on|off (pinned)` (this project's pin, which wins in
+both directions - a pinned `on` revives a tool the config disabled). A tick
+that agrees with the config filter clears the pin, so a row always returns to
+its default. A tool that is registered but not offered right now - its group
+is out of mode (`/devel`, skills), or its MCP server is not connected - is
+still listed and marked `not available`, so the row cannot claim a tool is on
+while the model cannot call it. A pin whose name has since gone (its server
+disconnected, the tool removed) is still listed too, so it can be cleared.
+
+While a change is still waiting to be applied, the panel's footer says so: a
+server ticked on in `/mcp configure` has no tools to list until it applies.
+
 #### MCP
 
-| Command           | Description                       |
-| ----------------- | --------------------------------- |
-| `/mcp connect`    | Connect to configured MCP servers |
-| `/mcp disconnect` | Disconnect from MCP servers       |
-| `/mcp reload`     | Reload MCP server connections     |
+| Command                 | Description                                           |
+| ----------------------- | ----------------------------------------------------- |
+| `/mcp`                  | List servers, their tools and their per-project state |
+| `/mcp configure`        | Choose this project's servers in a panel (TUI)        |
+| `/mcp on\|off <server>` | Pin a server on/off for this project                  |
+| `/mcp reset <server>`   | Clear the pin (inherit the global setting)            |
+| `/mcp connect`          | Connect to configured MCP servers                     |
+| `/mcp disconnect`       | Disconnect from MCP servers                           |
+| `/mcp reload`           | Reload MCP server connections                         |
+
+**Per-project server pins.** `/mcp configure` (TUI) opens a panel of the
+configured servers with their state; tick the ones this project should use and
+press Enter. The command forms do the same without the panel. Both tab-complete:
+`/mcp <tab>` lists the verbs, and `/mcp on <tab>` (or `off`/`reset`) lists your
+configured server names. A pin is stored
+per project in `~/.agent13/pins.toml` (`[mcp]`), and the listing always names
+its source - `on (default)`, `off (global)`, `off (pinned)` - so "off" is
+never ambiguous.
+
+**Changes apply on your next message**, not instantly: the tool list sits at
+the front of the request, so the turn that applies a pin re-reads the full
+context (one slower turn). Toggling several servers or tools in the panel
+costs one such turn, not one per item.
 
 #### Journal
 
@@ -517,6 +571,7 @@ agent13 http://localhost:8012/v1 --model devstral2
 name = "my_server"
 transport = "http"
 url = "http://localhost:8000/mcp"
+enabled = true   # global default; "/mcp off my_server" overrides it per project
 
 # stdio transport (local process)
 [[mcp_servers]]
@@ -636,12 +691,69 @@ absolute project path) - the same store `/sandbox pin` and `/devel pin` use.
 
 | Command                    | Effect                                                   |
 | -------------------------- | -------------------------------------------------------- |
-| `/reasoning hide` / `show` | fold / expand new widgets for this session               |
-| `/reasoning pin` / `unpin` | keep the current setting for this project / drop the pin |
-| `/reasoning`               | status: effective value, pin, config default             |
+| `/thinking hide` / `show`  | fold / expand new widgets for this session               |
+| `/thinking pin` / `unpin`  | keep the current setting for this project / drop the pin |
+| `/thinking`                | status: effective value, pin, config default             |
 | `/toolview ...`            | the same verbs for tool call/result widgets              |
 
 `/status` shows both effective values under Settings.
+
+### API Context Configuration
+
+What the model is **sent** - the other axis from what you see
+(see [Reasoning Token Control](#reasoning-token-control)).
+
+```toml
+[context]
+remove_reasoning = false   # strip reasoning tokens between turns
+```
+
+Precedence, highest first: `--remove-api-reasoning` flag > per-project pin >
+`[context]` config > built-in default (`false` = keep reasoning in the context).
+
+| Command                               | Effect                                                   |
+| ------------------------------------- | -------------------------------------------------------- |
+| `/remove-api-reasoning on` / `off`    | strip / keep reasoning for this session                  |
+| `/remove-api-reasoning pin` / `unpin` | keep the current setting for this project / drop the pin |
+| `/remove-api-reasoning`               | status: value, pin, config default                       |
+
+Pins live in the same `~/.agent13/pins.toml` store as the display settings, and
+`/status` shows the effective value.
+
+### Tool Calls in Reasoning
+
+Some models write a tool call into their **reasoning** text instead of using the
+standard `tool_calls` field. Agent13 can look for those and act on them - but the
+detection is a heuristic, and it can act on a tool the model only *discussed*:
+one real misfire ran `command` with no arguments at all. So it reports rather
+than executes.
+
+```toml
+[context]
+tool_calls_in_reasoning = "notify"   # off | notify | execute
+```
+
+| Value     | Effect                                                       |
+| --------- | ------------------------------------------------------------ |
+| `off`     | do not scan reasoning for tool calls                         |
+| `notify`  | say so, but never execute (the default)                      |
+| `execute` | detect, strip and run them (the old unconditional behaviour) |
+
+Precedence, highest first: `--tool-calls-in-reasoning` flag > per-project pin >
+`[context]` config > built-in default (`notify`).
+
+| Command                                               | Effect                                                   |
+| ----------------------------------------------------- | -------------------------------------------------------- |
+| `/tool-calls-in-reasoning off` / `notify` / `execute` | set it for this session                                  |
+| `/tool-calls-in-reasoning pin` / `unpin`              | keep the current setting for this project / drop the pin |
+| `/tool-calls-in-reasoning`                            | status: value, pin, config default                       |
+
+Executing is strictly opt-in: a value that is not one of the three above is
+treated as `off`, so a typo can never turn execution on.
+
+A model that genuinely needs this looks like it has gone quiet - it reasons,
+emits no tool call, and the turn ends. With the default `notify` you get a
+warning naming the tool it wanted to call.
 
 ### Bell Configuration
 
@@ -1105,14 +1217,100 @@ Use `/snippet` to see available snippets. In the TUI `/snippet use <name>` fills
 
 Agent13 can include or exclude reasoning tokens (chain-of-thought) in message history:
 
-- `--remove-api-reasoning` - Strip reasoning tokens between turns. Reduces context size and focuses on final answers. Recommended for most use cases.
-- `/remove-api-reasoning on|off` - the same switch at runtime (bare command toggles).
+- `--remove-api-reasoning` - strip reasoning tokens between turns for this run. Reduces context size and focuses on final answers. Recommended for most use cases.
+- `/remove-api-reasoning on|off` - the same switch at runtime.
+- `/remove-api-reasoning pin|unpin` - keep the current setting for this project.
+- `/remove-api-reasoning` - status: the value, the project pin, and the `[context]` config default.
+
+Precedence, highest first: `--remove-api-reasoning` flag > per-project pin >
+`[context] remove_reasoning` > off. See
+[API Context Configuration](#api-context-configuration) for the config key.
 
 This controls what the **API receives**. What you **see** is a separate axis - the
-`/reasoning` and `/toolview` commands and the `[ui]` keys in
+`/thinking` and `/toolview` commands and the `[ui]` keys in
 [Chat Display Configuration](#chat-display-configuration).
 
 Toggle reasoning visibility in the TUI with `Ctrl+O` to collapse/expand reasoning content.
+
+### Reasoning Effort
+
+How much the model reasons before answering is a request parameter, sent on
+user turns:
+
+| Command              | Effect                                                     |
+| -------------------- | ---------------------------------------------------------- |
+| `/reasoning off`     | send nothing - the model name's own suffix governs (default) |
+| `/reasoning none`    | request no reasoning (model-dependent - see below)          |
+| `/reasoning low` ... `max` | send that effort level                                |
+| `/reasoning pin` / `unpin` | pin the current session level for this project / drop it |
+| `/reasoning quick`   | show the quick value - what `?` messages send (default `:nothink`) |
+| `/reasoning quick <level>` | set the quick level                                   |
+| `/reasoning quick :<suffix>` | use a model variant instead (e.g. `:nothink`) - see below |
+| `/reasoning quick pin` / `unpin` | pin the quick value for this project / drop it |
+| `/reasoning`         | status: both dials (session + quick) and their sources      |
+
+A message starting with `?` is a one-shot at the **quick value** without
+changing the session level: `?What did you mean by the term estate` answers
+immediately. A bare `?` is literal text. The status bar shows `rsn: <level>`
+while a session level is active.
+
+The quick dial exists because templates map `reasoning_effort` differently.
+Measured on one oMLX server (2026-11-28): `low` clamps to the template minimum
+on GLM and gpt-oss (a ~4-6x reduction); `none` is a true zero only on
+DeepSeek-V4.1-Flash, does nothing extra on gpt-oss, and on GLM produces MORE
+thinking than sending nothing. So the default is the model VARIANT `:nothink`
+(a hard switch, where your provider offers it) and `low` is only the fallback
+for a model that has no such variant. Point it at `none` per project when your
+model supports a true zero (`/reasoning quick none`, `/reasoning quick pin`).
+
+On a provider that lists the variant, an untouched `?` therefore sends no
+reasoning parameter at all - deliberately the fastest, cheapest answer, at the
+cost of accuracy on anything needing working through.
+
+#### Model variants - the reliable switch
+
+If your provider lists a variant of your model - a colon-suffixed entry such
+as `DeepSeek-V4.1-Flash-oQ4e-mtp:nothink` - point the quick dial at the
+SUFFIX instead of a level:
+
+```
+/reasoning quick :nothink
+```
+
+The leading colon means "append this to whatever model I am on", so the
+setting is portable: switch models and the method follows, falling back to
+`low` if the new model has no such variant. This is also the default for `?`
+on a model that lists it, but any variant your provider exposes works - only
+the default is fixed to `:nothink`. Tab after
+`/reasoning quick ` completes the variants your current model offers, and
+`/reasoning` shows what the setting will actually send.
+
+Prefer the variant where one exists. Its own template governs, which is a
+HARD switch - measured at 0 reasoning characters on a 200k-token agentic
+session where the `reasoning_effort` parameter was only advisory. It is not
+free on the first switch, though: measured 2026-12-07, the first `:nothink`
+turn of a session re-prefilled all 210,719 prompt tokens (`cached_tokens: 0`,
+449 s to first token), and the next variant turn reused 204,800 of 213,931.
+Each lineage is warm only after it has been used once, so a switch costs the
+delta since that lineage was last used.
+
+That delta can be large, because the two renders differ by more than the
+template: with tools in the request - which every agent13 request has - the
+server replays the whole session's past `reasoning_content` into the thinking
+prompt and none into the variant's. On a long session that is over 100k
+tokens, so the first `?` of a long run is the expensive one.
+
+The parameter, by contrast, is rendered INTO the prompt: toggling it changes
+the prefix, so the server re-prefills the whole context (measured ~10
+minutes at 222k tokens). Use `?` in runs rather than sprinkled, or set the
+session level once with `/reasoning <level>` + `/reasoning pin` and leave it.
+
+The trade is real: on a probe, the model answered 17x23 vs 350 correctly with
+reasoning and wrongly without. Use `?` for definitions and clarifications, not
+for anything computational. System turns (the auto-context wrap-up and
+compaction) always reason at the model default - distillation quality is worth
+the wait. If reasoning content arrives despite `none` (some templates clamp to
+a floor instead of zero), agent13 warns you once per session.
 
 ## Prompt Management
 
@@ -1178,6 +1376,8 @@ If the changelog can't be fetched, the offer appears without the notes. Disable 
 | `agent13 --upgrade` | Non-interactive - check and apply from the command line, then exit                   |
 | `/upgrade`          | REPL only - checks, downloads wheel from GitHub, installs, then tells you to restart |
 | Manual              | Run the `uv tool install --force <url>` command from the notification                |
+
+Every release pins its full runtime dependency set, so an update installs exactly the versions that release was tested against, not whatever is newest that day. The trade-off is that a security fix in one of those dependencies arrives with the next agent13 release rather than on your next update.
 
 ### Update Configuration
 

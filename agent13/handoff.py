@@ -105,15 +105,27 @@ def for_user_items(handoff: Handoff | None) -> list[str]:
     return handoff.for_user[:MAX_FOR_USER]
 
 
-def render_for_user(items: list[str]) -> str:
+def render_for_user(items: list[str], record_moved: bool = False) -> str:
     """The seed's FOR THE USER block, or "" when there is nothing to carry.
 
     Lifted above the index rather than left inside the journal entry: if the
     point is that the next session must act on them, burying them in a 9k-char
     entry defeats it.
+
+    ``record_moved`` adds one final line: the truth was written after this
+    entry, so an item can already be false by the time it is read (measured
+    2026-12-01 - "UNCOMMITTED and untested" was true at 17:17 and false by
+    18:19, with no second entry). It goes INSIDE the block, as its last line,
+    so it travels with the items and the index injection that follows cannot
+    separate it from them. No items -> no block -> no line.
     """
     if not items:
         return ""
     lines = ["FOR THE USER (unresolved):"]
     lines.extend(f"- {item}" for item in items)
+    if record_moved:
+        lines.append(
+            "(the record changed after this entry was written - re-read "
+            "section 6 before acting on the items above)"
+        )
     return "\n".join(lines)

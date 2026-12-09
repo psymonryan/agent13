@@ -178,7 +178,7 @@ async def test_prefixed_message_still_sends_normally(isolated_config):
         await _submit(pilot, app, "!!do the thing")
 
         app.agent.add_message.assert_awaited_once_with(
-            "do the thing", priority=True, interrupt=True
+            "do the thing", priority=True, interrupt=True, reasoning_once=None
         )
         # The queued item was NOT promoted
         assert app.agent.queue.items[0].interrupt is False

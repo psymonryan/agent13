@@ -107,6 +107,26 @@ mindmap_quiet_seconds = 20
 # the bundled outline style. Point it at any map you like the look of.
 # mindmap_style_template = "~/maps/journal.itmz"
 
+# API-context settings
+# remove_reasoning = true  → reasoning tokens (chain-of-thought) are stripped
+#   from the API context between turns: a smaller, cheaper context, and the
+#   model no longer reads its own earlier thinking.
+# Set for one run with --remove-api-reasoning, or per project at runtime with
+# /remove-api-reasoning on|off then /remove-api-reasoning pin.
+# Precedence: --remove-api-reasoning flag > project pin > this value.
+[context]
+remove_reasoning = false
+
+# Tool calls the model writes into its reasoning field instead of the standard
+# tool_calls (the "Qwen workaround"). A heuristic, and it can act on a tool the
+# model only DISCUSSED - one misfire executed `command` with no arguments at
+# all - so it reports rather than executes by default.
+#   "off"     - do not scan reasoning for tool calls
+#   "notify"  - say so, but never execute (default)
+#   "execute" - detect, strip and run them
+# Change at runtime with: /tool-calls-in-reasoning off|notify|execute|pin|unpin
+tool_calls_in_reasoning = "notify"
+
 # UI settings
 # cursor_blink = false  → solid cursor, no periodic terminal output (default, tmux-friendly)
 # cursor_blink = true   → blinking cursor (causes periodic output, triggers tmux activity)
@@ -116,7 +136,7 @@ mindmap_quiet_seconds = 20
 #   one-line header (⚙ name / ✓ name); click to expand args and result.
 # Both are DISPLAY settings - to stop reasoning tokens being sent to the API
 # at all, use --remove-api-reasoning / /remove-api-reasoning.
-# Change at runtime with: /reasoning hide|show|pin|unpin
+# Change at runtime with: /thinking hide|show|pin|unpin
 #                         /toolview hide|show|pin|unpin
 [ui]
 cursor_blink = false

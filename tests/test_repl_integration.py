@@ -86,20 +86,25 @@ class _StartupEOFError(Exception):
         )
 
 
-def _spawn_repl_with_retry(provider, model, env, timeout=30, retries=1):
+def _spawn_repl_with_retry(provider, model, env, timeout=30, retries=1,
+                           extra_args=None):
     """Spawn a REPL and wait for its first prompt, retrying on startup EOF.
 
     Windows PopenSpawn can non-deterministically hit EOF at startup (a pipe
     buffering race, not a real failure). On `_StartupEOFError` we close the
     dead process and respawn, up to `retries` extra attempts. The final
     attempt's error propagates as an AssertionError with captured output.
+
+    `extra_args` are appended after the standard ones (e.g. a flag under test).
     """
     from .helpers import spawn_process
     last_err = None
+    args = ["run", "agent13", provider, "--repl", "--model", model]
+    args += list(extra_args or [])
     for attempt in range(retries + 1):
         proc = spawn_process(
             "uv",
-            args=["run", "agent13", provider, "--repl", "--model", model],
+            args=args,
             env=env,
             encoding="utf-8",
             timeout=timeout,
@@ -1342,6 +1347,73 @@ class TestBellCommandExperience:
         try:
             proc.sendline("/bell-command nonexistent_xyz_123")
             proc.expect("not executable", timeout=10)
+            wait_for_prompt(proc)
+        finally:
+            proc.close()
+
+
+def _env_with_config(tmp_path, mock_llm_server, extra: str = ""):
+    """A REPL env whose config carries an extra block (e.g. [context])."""
+    config_dir = tmp_path / "agent13-config"
+    config_dir.mkdir()
+    saves_dir = tmp_path / "saves"
+    saves_dir.mkdir()
+
+    config_content = f"""[saves]
+location = "central"
+
+[[providers]]
+name = "test_mock"
+api_base = "http://localhost:{mock_llm_server.port}/v1"
+api_key = "test-key"
+{extra}
+"""
+    (config_dir / "config.toml").write_text(config_content)
+
+    env = os.environ.copy()
+    env["AGENT13_CONFIG_DIR"] = str(config_dir)
+    env["AGENT13_SAVES_DIR"] = str(saves_dir)
+    env["AGENT13_NO_UPDATE_CHECK"] = "1"
+    return env
+
+
+class TestRemoveApiReasoningExperience:
+    """Startup resolution of the API-context reasoning strip.
+
+    Precedence is the usual one - explicit flag > per-project pin > [context]
+    config default. Only the two ends are provable here (no pins file exists
+    in the temp config dir); the pin's own behaviour is covered in
+    tests/test_remove_api_reasoning.py.
+    """
+
+    def test_config_key_sets_it_at_startup(self, tmp_path, mock_llm_server):
+        env = _env_with_config(
+            tmp_path, mock_llm_server,
+            extra='\n[context]\nremove_reasoning = true\n',
+        )
+        proc = _spawn_repl_with_retry("test_mock", "mock-model", env, timeout=60)
+        try:
+            proc.sendline("/remove-api-reasoning")
+            proc.expect("Remove API reasoning: on", timeout=15)
+            proc.expect("Config default: on", timeout=15)
+            wait_for_prompt(proc)
+        finally:
+            proc.close()
+
+    def test_flag_wins_over_the_config_default(self, tmp_path, mock_llm_server):
+        # No [context] block -> the config default is off, so only the flag
+        # can turn it on. This is what proves the flag is tri-state (None when
+        # omitted) rather than a bare store_true.
+        env = _env_with_config(tmp_path, mock_llm_server)
+        proc = _spawn_repl_with_retry(
+            "test_mock", "mock-model", env, timeout=60,
+            extra_args=["--remove-api-reasoning"],
+        )
+        try:
+            proc.sendline("/remove-api-reasoning")
+            proc.expect("Remove API reasoning: on", timeout=15)
+            proc.expect("Pinned for this project: no", timeout=15)
+            proc.expect("Config default: off", timeout=15)
             wait_for_prompt(proc)
         finally:
             proc.close()

@@ -15,8 +15,6 @@ import re
 import sys
 import urllib.parse
 
-import httpx
-
 import tomllib
 
 from dotenv import load_dotenv
@@ -155,6 +153,7 @@ class MCPServerConfig:
     Attributes:
         name: Server name (no spaces or slashes)
         transport: "stdio" or "http"
+        enabled: Global default; a project pin (/mcp on|off) overrides it
         url: URL for HTTP transport
         command: Command for stdio transport
         args: Arguments for stdio transport
@@ -169,6 +168,9 @@ class MCPServerConfig:
 
     name: str
     transport: Literal["stdio", "http"]
+    # The GLOBAL default for this server. A project pin (/mcp on|off) overrides
+    # it in both directions; see effective_mcp_servers().
+    enabled: bool = True
     url: Optional[str] = None
     command: Optional[str] = None
     args: list[str] = field(default_factory=list)
@@ -190,6 +192,9 @@ class MCPServerConfig:
         if self.transport not in ("stdio", "http"):
             errors.append(f"Invalid transport: {self.transport}")
 
+        if not isinstance(self.enabled, bool):
+            errors.append(f"'enabled' must be a boolean, got {self.enabled!r}")
+
         if self.transport == "http":
             if not self.url:
                 errors.append("HTTP transport requires 'url'")
@@ -206,6 +211,80 @@ class MCPServerConfig:
             errors.append(f"Tools in both enabled and disabled: {overlap}")
 
         return errors
+
+
+def mcp_server_state(
+    server: MCPServerConfig, mcp_pins: dict[str, str]
+) -> tuple[bool, str]:
+    """Is this server ON for this project, and WHO decided?
+
+    Returns ``(enabled, source)``: ``"pinned"`` (a pin decided),
+    ``"global"`` (the server's own ``enabled = false``) or ``"default"``
+    (nothing overrode the default of on). The source is what makes the /mcp
+    listing and the configure panel honest - "off" alone cannot tell a server
+    switched off FOR THIS PROJECT from one that is off everywhere.
+    """
+    pin = mcp_pins.get(server.name)
+    if pin == "on":
+        return True, "pinned"
+    if pin == "off":
+        return False, "pinned"
+    return (True, "default") if server.enabled else (False, "global")
+
+
+def effective_mcp_servers(
+    config: "Config", mcp_pins: dict[str, str]
+) -> list[MCPServerConfig]:
+    """The servers this project should actually connect to.
+
+    Global ``enabled`` first, then the project pin overrides it - in BOTH
+    directions, since switching ON a globally disabled server is half the
+    point. An absent pin inherits. Order is preserved: connection order is
+    observable in the logs.
+
+    Args:
+        config: Loaded config; ``config.mcp_servers`` is the full list.
+        mcp_pins: ``{server_name: "on"|"off"}`` for the project.
+    """
+    return [
+        server
+        for server in config.mcp_servers
+        if mcp_server_state(server, mcp_pins)[0]
+    ]
+
+
+def tool_state(
+    name: str,
+    enabled_tools: list[str],
+    disabled_tools: list[str],
+    tool_pins: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Is this tool available for this project, and WHO decided?
+
+    Returns ``(available, source)``: ``"pinned"`` (this project's ``[tools]``
+    pin decided), ``"global"`` (the config ``enabled_tools`` /
+    ``disabled_tools`` filter excluded it) or ``"default"`` (nothing overrode
+    the default of on). The source is what makes the ``/tools`` listing and the
+    configure panel honest - "off" alone cannot tell a tool switched off FOR
+    THIS PROJECT from one the config excludes everywhere.
+
+    This is the CONFIG-level answer only: a tool can also be missing because
+    its group is not in mode (devel/skills) or because its MCP server is not
+    connected. Callers that can tell, say so separately.
+
+    Args:
+        name: Exact tool name.
+        enabled_tools: Config whitelist patterns.
+        disabled_tools: Config blacklist patterns.
+        tool_pins: ``{exact_name: "on"|"off"}`` for the project (None = none).
+    """
+    from agent13.pins import PIN_OFF, PIN_ON
+    from agent13.tools import apply_tool_filter
+
+    on = apply_tool_filter(name, enabled_tools, disabled_tools, tool_pins)
+    if (tool_pins or {}).get(name) in (PIN_ON, PIN_OFF):
+        return on, "pinned"
+    return (on, "default") if on else (False, "global")
 
 
 @dataclass
@@ -251,6 +330,12 @@ class VisionConfig:
         return self.is_native_vision(model_name)
 
 
+# The states of the reasoning-tool-call switch, and the ONE home for them:
+# config validation, the CLI flag's choices, the slash command and its
+# completion all read this. "execute" is the old unconditional behaviour.
+TOOL_CALLS_IN_REASONING_MODES = ("off", "notify", "execute")
+
+
 @dataclass
 class Config:
     """Agent configuration loaded from TOML file.
@@ -267,6 +352,9 @@ class Config:
         cursor_blink: Whether the input cursor blinks (default false for tmux activity silence)
         reasoning_collapsed: Reasoning widgets start folded (display only, default true)
         toolview_collapsed: Tool call/result widgets start folded (display only, default true)
+        remove_reasoning: Strip reasoning tokens from the API context between turns
+        tool_calls_in_reasoning: What to do with tool calls the model writes into
+            its reasoning field - "off", "notify" or "execute"
     """
 
     providers: list[ProviderConfig] = field(default_factory=list)
@@ -285,6 +373,15 @@ class Config:
     cursor_blink: bool = False  # Whether input cursor blinks (false = tmux-friendly)
     reasoning_collapsed: bool = True  # Reasoning widgets start folded (display)
     toolview_collapsed: bool = True  # Tool call/result widgets start folded
+    # Strip reasoning tokens from the API context between turns. Set per run
+    # with --remove-api-reasoning, per project with /remove-api-reasoning pin,
+    # or here as the fallback ([context] remove_reasoning).
+    remove_reasoning: bool = False
+    # What to do with tool calls the model writes into its reasoning field
+    # instead of the standard tool_calls. Set per run with
+    # --tool-calls-in-reasoning, per project with /tool-calls-in-reasoning
+    # pin, or here as the fallback ([context] tool_calls_in_reasoning).
+    tool_calls_in_reasoning: str = "notify"
     # Status-bar Ctx segment: text/background colour per pressure band.
     # "" = no colour (fg falls back to the bar's text colour, bg to its own).
     ctx_warn_fg: str = "yellow"  # At 80% of auto_context_threshold
@@ -417,6 +514,7 @@ class Config:
             config_obj = MCPServerConfig(
                 name=server_data.get("name"),
                 transport=server_data.get("transport"),
+                enabled=server_data.get("enabled", True),
                 url=server_data.get("url"),
                 command=server_data.get("command"),
                 args=server_data.get("args", []),
@@ -653,6 +751,32 @@ class Config:
                         "(or \"\" for the bundled default style)."
                     )
                 config.tools_mindmap_style_template = template.strip()
+
+        # Parse [context] section. Fail fast on a bad value, like [ui]: a typo
+        # must surface at startup, never be silently dropped.
+        context_data = data.get("context", {})
+        if isinstance(context_data, dict):
+            if "remove_reasoning" in context_data:
+                value = context_data["remove_reasoning"]
+                if not isinstance(value, bool):
+                    raise ConfigFileError(
+                        "[context] 'remove_reasoning' must be a boolean "
+                        "(true = strip reasoning from the API context between "
+                        f"turns), got {value!r}."
+                    )
+                config.remove_reasoning = value
+
+            if "tool_calls_in_reasoning" in context_data:
+                value = context_data["tool_calls_in_reasoning"]
+                if value not in TOOL_CALLS_IN_REASONING_MODES:
+                    raise ConfigFileError(
+                        "[context] 'tool_calls_in_reasoning' must be one of "
+                        f"{', '.join(TOOL_CALLS_IN_REASONING_MODES)} "
+                        "(off = do not scan reasoning for tool calls, "
+                        "notify = say so but never execute, "
+                        f"execute = run them), got {value!r}."
+                    )
+                config.tool_calls_in_reasoning = value
 
         # Parse [ui] section
         ui_data = data.get("ui", {})
@@ -950,12 +1074,23 @@ def create_client(
     Returns:
         Configured AsyncOpenAI client instance
     """
-    from openai import AsyncOpenAI
+    from openai import AsyncOpenAI, Timeout
 
+    # Build the timeout from the SDK's OWN class, never from a third-party HTTP
+    # library's. openai 3.x talks to httpx2, and handing it an httpx.Timeout
+    # used to be silently accepted only because httpx2 2.16 coerced it - worse,
+    # the coercion left the LEGACY object nested inside (`timeout.read` came
+    # back as an httpx.Timeout, not a float). httpx2 2.17 rejects it outright:
+    #   TypeError: Invalid timeout: expected a number, `None`, a tuple or
+    #   `httpx2.Timeout`, got <class 'httpx.Timeout'>
+    # which crashed EVERY startup for anyone whose fresh `uv tool install`
+    # resolved 2.17.0, while the dev tree stayed green on the pinned 2.16.2.
+    # `openai.Timeout` IS httpx2.Timeout, resolved by the SDK, so it cannot
+    # drift with whichever HTTP library openai uses next (2026-12-01).
     return AsyncOpenAI(
         base_url=base_url,
         api_key=api_key,
-        timeout=httpx.Timeout(
+        timeout=Timeout(
             connect=connect_timeout,
             read=read_timeout,
             write=600.0,

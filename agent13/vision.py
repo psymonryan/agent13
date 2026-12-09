@@ -139,14 +139,16 @@ async def describe_image(
     Returns:
         Text description from the vision model.
     """
-    import httpx
+    from openai import AsyncOpenAI, Timeout
 
-    from openai import AsyncOpenAI
-
+    # The SDK's own Timeout class, never httpx's: openai 3.x talks to httpx2,
+    # and httpx2 2.17 rejects a foreign httpx.Timeout with a TypeError (it
+    # accepted it until 2.16 only by coercing it). Same trap as create_client -
+    # see the note there (2026-12-01).
     client = AsyncOpenAI(
         base_url=provider.api_base,
         api_key=provider.get_api_key() or "unused",
-        timeout=httpx.Timeout(provider.connect_timeout, read=provider.read_timeout),
+        timeout=Timeout(provider.connect_timeout, read=provider.read_timeout),
     )
 
     kwargs = {

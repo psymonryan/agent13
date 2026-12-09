@@ -14,6 +14,7 @@ ticket hit 24 of 39 topics (71% of the record), which is no selection at all.
 """
 
 from agent13.truth_select import (
+    b_block_owner,
     DEFAULT_BUDGET,
     DEFAULT_THRESHOLD,
     DF_CEILING,
@@ -99,6 +100,47 @@ class TestBBlock:
     def test_query_unions_the_rank_one_ticket(self):
         entry = "**b. NEXT SESSION, FIRST ACTION**\n- ALPHA\n\n**c. X**\n"
         assert "Fix the" in build_query(entry, RECORD)
+
+
+class TestBBlockOwner:
+    """The (USER) tag on the b. heading - what the restart hint reads.
+
+    The tag exists because the restart hint used to say "work the top ticket"
+    unconditionally, and when the real next action was the USER's the agent
+    resolved that conflict by finding work it could do alone (2026-12-03: it
+    replaced a workbook that was being tested at that moment).
+    """
+
+    def test_the_prompt_shape_carries_the_tag(self):
+        """The shape the prompt asks for: the tag after ACTION, sentence after."""
+        entry = (
+            "**b. NEXT SESSION, FIRST ACTION (USER)** - Simon install-tests "
+            "WorkProgramTool-2026-12-03.zip on the rolled-back image.\n\n"
+            "**c. STATE AT HANDOFF** - the share is blocked.\n"
+        )
+        assert b_block_owner(entry) == "user"
+
+    def test_an_agent_tag_reads_agent(self):
+        entry = "**b. NEXT SESSION, FIRST ACTION (AGENT)**\n- fix the panel\n"
+        assert b_block_owner(entry) == "agent"
+
+    def test_untagged_is_agent(self):
+        """The default that leaves every entry already in every journal alone."""
+        entry = "**b. NEXT SESSION, FIRST ACTION**\n- fix the panel\n"
+        assert b_block_owner(entry) == "agent"
+
+    def test_the_tag_is_case_insensitive(self):
+        entry = "**b. NEXT SESSION, FIRST ACTION (user)**\n- ask Simon\n"
+        assert b_block_owner(entry) == "user"
+
+    def test_a_tag_in_a_bullet_below_the_heading_is_ignored(self):
+        """Only the heading line carries the tag - a bullet is prose."""
+        entry = "**b. NEXT SESSION, FIRST ACTION**\n- (USER) ask Simon\n\n**c. X**\n"
+        assert b_block_owner(entry) == "agent"
+
+    def test_no_b_block_is_agent(self):
+        assert b_block_owner("## 2026-01-01 10:00 - x\njust prose\n") == "agent"
+        assert b_block_owner("") == "agent"
 
 
 class TestSelectTopics:

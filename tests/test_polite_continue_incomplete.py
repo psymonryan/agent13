@@ -108,7 +108,7 @@ class TestPoliteContinueIncompleteTurn:
 
         lock_states = []
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             lock_states.append(
                 ("at_llm_turn", _polite_acquired, agent.polite_lock.is_held())
             )
@@ -146,7 +146,7 @@ class TestPoliteContinueIncompleteTurn:
 
         lock_states = []
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             lock_states.append(
                 ("at_llm_turn", _polite_acquired, agent.polite_lock.is_held())
             )
@@ -174,7 +174,7 @@ class TestPoliteContinueIncompleteTurn:
 
         acquired_flags = []
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             acquired_flags.append(_polite_acquired)
 
         async def fake_execute_tool(name, args):
@@ -239,7 +239,7 @@ class TestPoliteContinueIncompleteTurn:
                 asyncio.create_task(_resume())
             return "ok"
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             return None
 
         with (
@@ -269,7 +269,7 @@ class TestPoliteContinueIncompleteTurn:
         agent._running = True
         agent.set_polite(interval=0.01)
 
-        async def failing_llm_turn(_polite_acquired=False):
+        async def failing_llm_turn(_polite_acquired=False, **kwargs):
             raise RuntimeError("LLM exploded")
 
         with patch.object(agent, "_llm_turn", side_effect=failing_llm_turn):
@@ -291,7 +291,7 @@ class TestPoliteContinueIncompleteTurn:
         async def failing_execute_tool(name, args):
             raise RuntimeError("tool exploded")
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             return None
 
         with (
@@ -330,7 +330,7 @@ class TestContinueIncompleteRunningState:
 
         running_states = []
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             running_states.append(agent._running)
 
         with patch.object(agent, "_llm_turn", side_effect=fake_llm_turn):
@@ -385,7 +385,7 @@ class TestMarkerPop:
 
         seen = []
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             seen.append([dict(m) for m in agent.messages])
 
         with patch.object(agent, "_llm_turn", side_effect=fake_llm_turn):
@@ -414,7 +414,7 @@ class TestMarkerPop:
 
         seen = []
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             seen.append([dict(m) for m in agent.messages])
 
         with patch.object(agent, "_llm_turn", side_effect=fake_llm_turn):
@@ -451,7 +451,7 @@ class TestMarkerPop:
 
         seen = []
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             seen.append([dict(m) for m in agent.messages])
 
         with patch.object(agent, "_llm_turn", side_effect=fake_llm_turn):
@@ -487,7 +487,7 @@ class TestContinueIncompleteJournalReflection:
         order = []
         reflect = AsyncMock()
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             order.append("llm_turn")
 
         async def fake_execute_tool(name, args):
@@ -519,7 +519,7 @@ class TestContinueIncompleteJournalReflection:
         order = []
         reflect = AsyncMock()
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             order.append("llm_turn")
 
         with (

@@ -112,6 +112,42 @@ def log_event(event: str, data: dict[str, Any], level: str = "DEBUG") -> None:
         pass  # Never fail the app due to logging
 
 
+def _default_log_path() -> Path:
+    """The log path when init_debug() never ran - same default it uses."""
+    return Path.home() / ".agent13" / "debug.log"
+
+
+def log_event_always(event: str, data: dict[str, Any], level: str = "DEBUG") -> None:
+    """Log an event even when --debug was not passed.
+
+    log_event no-ops unless init_debug() ran, which left the stall watchdog
+    mute in every ordinary session: it sampled, detected, formatted the
+    stack - and dropped it (observed 2026-11-26: zero stall_watchdog events
+    possible since the watchdog shipped). Stall-class diagnostics write
+    through this instead: same entry shape, same file, no gate.
+
+    When --debug IS on this delegates to log_event, so the entry is written
+    exactly once either way.
+    """
+    if _debug_enabled and _log_file is not None:
+        log_event(event, data, level)
+        return
+
+    path = _log_file if _log_file is not None else _default_log_path()
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "level": level,
+        "event": event,
+        "data": data,
+    }
+    try:
+        _ensure_dir(path.parent)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # A diagnostic must never take the app down.
+
+
 def log_error(error: Exception, context: Optional[dict] = None) -> None:
     """Log an error with traceback.
 

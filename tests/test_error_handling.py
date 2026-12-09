@@ -187,10 +187,20 @@ class TestAgentErrorHandling:
         assert "API failed" in errors[0].message
 
     @pytest.mark.asyncio
-    async def test_agent_includes_error_type_on_network_error(self):
-        """Test that agent includes error_type for network errors."""
+    async def test_agent_includes_error_type_on_network_error(self, monkeypatch):
+        """A network error is RETRIED, then reported with its error_type.
+
+        It used to be reported immediately. Since the transient-retry change a
+        connection error is retried first, so the ERROR arrives once the retry
+        budget is spent - the backoff is patched to zero here so the test does
+        not sit through 5+15+45s.
+        """
         from openai import AsyncOpenAI, APIConnectionError
         import httpx
+
+        from agent13 import core as core_mod
+
+        monkeypatch.setattr(core_mod, "_API_RETRY_BACKOFF", (0, 0, 0))
 
         client = MagicMock(spec=AsyncOpenAI)
         client.chat = MagicMock()
@@ -213,7 +223,12 @@ class TestAgentErrorHandling:
         await agent.add_message("Hello")
 
         task = asyncio.create_task(agent.run())
-        await asyncio.sleep(0.2)
+        # Poll rather than sleep a fixed time: with the retries now in front of
+        # it, "0.2s" is a race, not a bound.
+        for _ in range(200):
+            await asyncio.sleep(0.02)
+            if errors:
+                break
         agent.stop()
         await task
 

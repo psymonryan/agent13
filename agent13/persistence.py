@@ -37,7 +37,10 @@ def _ensure_ctx_stem(name: str) -> str:
 _WIN_INVALID_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
 # Device names Windows refuses even with an extension (CON.txt, COM1.ctx, ...).
 _WIN_RESERVED = {
-    "CON", "PRN", "AUX", "NUL",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
@@ -366,6 +369,7 @@ def save_context(agent: "Agent", path: Path | str) -> None:
     # so agent.messages always reflects the compacted state.
     # Save messages as-is (including reasoning_content) so that on load
     # the KV cache prefix still matches and avoids a cache miss.
+    from agent13.core import DEFAULT_QUICK_VALUE
     messages_copy = [dict(msg) for msg in agent.messages]
     incomplete_turn = _is_incomplete_turn(messages_copy)
 
@@ -385,6 +389,15 @@ def save_context(agent: "Agent", path: Path | str) -> None:
         # Session-lifetime degenerate-nudge total (additive - absent in older
         # saves; load defaults 0 = keep current).
         "nudges_total": getattr(agent, "_degenerate_nudges_total", 0),
+        # Reasoning-effort level ("/reasoning <level>"). Additive - absent in
+        # older saves; load falls back to "off" (also on an unknown value).
+        "reasoning_effort": getattr(agent, "reasoning_effort_level", "off"),
+        # The quick value - what the ? one-shot prefix sends (a level OR a
+        # model-variant suffix). Additive; load falls back to the default
+        # (also on an unknown value).
+        "reasoning_quick_level": getattr(
+            agent, "reasoning_quick_level", DEFAULT_QUICK_VALUE
+        ),
         # Goal window (/grind). Persisted so a process restart resumes with
         # the REAL remaining time instead of restarting the clock. The two
         # question flags ride along for the crash case; load clears them
@@ -513,6 +526,27 @@ def load_context(agent: "Agent", path: Path | str) -> tuple[bool, str, bool]:
     # Degenerate-nudge total (additive; absent = keep the fresh value).
     agent._degenerate_nudges_total = int(context.get("nudges_total", 0) or 0)
 
+    # Reasoning-effort level. An unknown or missing value falls back to
+    # "off" (send no parameter) rather than failing the load - same pattern
+    # as the goal deadline above.
+    from agent13.core import REASONING_EFFORT_LEVELS
+
+    saved_level = context.get("reasoning_effort", "off")
+    agent.reasoning_effort_level = (
+        saved_level if saved_level in REASONING_EFFORT_LEVELS else "off"
+    )
+
+    # Quick value (? one-shot). A saved value is a level OR a model-variant
+    # suffix (":nothink"); unknown or missing falls back to the default.
+    from agent13.core import DEFAULT_QUICK_VALUE, is_variant_suffix
+
+    saved_quick = context.get("reasoning_quick_level", DEFAULT_QUICK_VALUE)
+    agent.reasoning_quick_level = (
+        saved_quick
+        if saved_quick in REASONING_EFFORT_LEVELS or is_variant_suffix(saved_quick)
+        else DEFAULT_QUICK_VALUE
+    )
+
     # A loaded context is a new conversation: forget the previous task's
     # duration so the status bar's "dur:" starts from nothing rather than
     # showing time from a task that is no longer loaded.
@@ -609,11 +643,8 @@ def list_all_saves() -> list[Path]:
             # Central mode: only the central dir holds auto-saves, and only
             # with the project-date prefix. Anything else (including manual
             # saves written to the central dir) is manual.
-            is_auto = (
-                f.parent == auto_dir
-                and _is_auto_save_name_for_dir(
-                    f.stem, is_central=True, project_name=project_name
-                )
+            is_auto = f.parent == auto_dir and _is_auto_save_name_for_dir(
+                f.stem, is_central=True, project_name=project_name
             )
         (auto_saves if is_auto else manual).append(f)
 

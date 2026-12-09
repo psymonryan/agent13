@@ -27,6 +27,7 @@ from textual.message import Message
 from textual.events import Click, MouseUp
 from textual.widget import MountError, Widget
 from ui.chat_input import ChatTextArea
+from ui.select_panel import SelectionPanel
 from ui.summary import budget_for, first_line, tool_what, truncate_line
 import time
 import argparse
@@ -40,6 +41,8 @@ from agent13.models import (
     select_model,
 )
 from agent13.config import current_provider_name
+from agent13.core import DEFAULT_QUICK_VALUE
+from agent13.pins import get_tool_pins
 from agent13.timing import TokenTimingTracker
 from agent13.file_injection import expand_file_mentions
 from agent13.bell import BellManager
@@ -140,7 +143,11 @@ _MODEL_DISPLAY_BUDGET = 16
 # (update_node_styles measured 1.7 s at 6,109 and 5.0 s at 18,309).
 # The message HISTORY is untouched - /history, /rebuild and the model's
 # context all still see everything; only the live widgets are bounded.
-MAX_CHAT_MESSAGES = 40
+# Doubled 40 -> 80 on 2026-12-09: 40 turns is under a screenful for a
+# working session. The cost is real and measured (see 4.3) - mounting one
+# message and every full-tree repaint get slower as this grows - so raise
+# it again only with the numbers in hand.
+MAX_CHAT_MESSAGES = 80
 
 
 def compress_model(model: str, budget: int = _MODEL_DISPLAY_BUDGET) -> str:
@@ -612,7 +619,7 @@ _TUI_LOCAL_COMMANDS = frozenset(
         "exit",
         "clear",
         "rebuild",
-        "reasoning",
+        "thinking",
         "toolview",
         "spinner",
         "clipboard",
@@ -850,6 +857,13 @@ class AgentTUI(App):
     # Can be disabled by setting this to False
     autocopy_to_clipboard: bool = True
 
+    # NOTE: Textual's command palette is LEFT ALONE, and this app binds no
+    # key for the selection panel (ui/select_panel.py). The prototype had a
+    # temporary ctrl+p dev trigger, which forced ENABLE_COMMAND_PALETTE = False
+    # because the palette claims ctrl+p with priority=True (textual/app.py:
+    # 874-890) and beat the app's binding. Both are gone (user's call,
+    # 2026-11-29): the panel is opened by /mcp, so ctrl+p is Textual's again.
+
     # Available slash commands for tab completion
     # Note: Named SLASH_COMMANDS to avoid conflict with Textual's command palette
     # which expects app.COMMANDS to be a list of command provider classes
@@ -932,6 +946,7 @@ class AgentTUI(App):
         include_skills: bool = False,
         journal_mode: bool = False,
         remove_reasoning: bool = False,
+        tool_calls_in_reasoning: str = "notify",
         continue_session: bool = False,
         devel_mode: bool = False,
         spinner_speed: str = "fast",
@@ -982,6 +997,8 @@ class AgentTUI(App):
                 unaffected. Default False (minimal context).
             journal_mode: Enable context compaction via reflection
             remove_reasoning: Strip reasoning tokens between turns
+            tool_calls_in_reasoning: "off" | "notify" | "execute" for
+                tool calls the model writes into its reasoning field
             continue_session: Load latest auto-save on startup
             devel_mode: Enable devel mode (show devel-group tools to the AI)
             spinner_speed: Spinner speed - 'fast' (100ms, braille), 'slow' (250ms, classic), or 'off'
@@ -1083,11 +1100,13 @@ class AgentTUI(App):
                 skills=skills_mode,
                 enabled_tools=config.enabled_tools or None,
                 disabled_tools=config.disabled_tools or None,
+                tool_pins=get_tool_pins(),
             ),
             execute_tool=execute_tool,
             response_format=response_format,
             journal_mode=journal_mode,
             remove_reasoning=remove_reasoning,
+            tool_calls_in_reasoning=tool_calls_in_reasoning,
             devel_mode=devel_mode,
             skills_mode=skills_mode,
             priming_enabled=priming_enabled,
@@ -1180,6 +1199,8 @@ class AgentTUI(App):
         self._streaming_reasoning_widget: ReasoningMessage | None = None
         self._streaming_content_widget: StreamingMessage | None = None
         self._in_reasoning: bool = False  # Track if currently in reasoning phase
+        # One-shot warning flag: the back-end ignored reasoning_effort=none.
+        self._rsn_none_warned: bool = False
         self._finalize_before_tool: bool = (
             False  # True if we finalized before a tool call
         )
@@ -1263,6 +1284,14 @@ class AgentTUI(App):
         # Last info pane content/mode — saved on hide so Enter can toggle it back open
         self._last_info_content: str | None = None
         self._last_info_mode: str | None = None
+
+        # The selection panel (ui/select_panel.py). At most one at a time: it
+        # takes the info pane's slot, so the pane hides while it is open and
+        # comes back when it closes. ``_select_future`` is what
+        # ``open_selection`` awaits - the same entry point the planned
+        # agent-facing "ask the user" tool will use.
+        self._select_panel = None
+        self._select_future = None
 
         # Register event handlers
         self._register_handlers()
@@ -2276,7 +2305,9 @@ class AgentTUI(App):
         await self._apply_focus_startup()
 
         # Connect to MCP servers if requested
-        if self._connect_mcp and self.agent._mcp_server_configs:
+        # The EFFECTIVE set, not the configured one: a project that pins every
+        # server off must not start a connect task at all.
+        if self._connect_mcp and self.agent.effective_mcp_server_configs():
             self._mcp_connect_task = asyncio.create_task(self._connect_mcp_on_startup())
 
     async def _apply_focus_startup(self) -> None:
@@ -2700,9 +2731,7 @@ class AgentTUI(App):
         if not self._chat_ready():
             return
         was_at_bottom = self._is_at_bottom()
-        msg = ToolWidget(
-            name, collapsed=self.agent.toolview_collapsed, kind="call"
-        )
+        msg = ToolWidget(name, collapsed=self.agent.toolview_collapsed, kind="call")
         msg.set_call(name, arguments, seq)
         msg.add_class("tool-call")
         if await self._safe_mount(msg):
@@ -2716,9 +2745,7 @@ class AgentTUI(App):
             return
         was_at_bottom = self._is_at_bottom()
 
-        msg = ToolWidget(
-            name, collapsed=self.agent.toolview_collapsed, kind="result"
-        )
+        msg = ToolWidget(name, collapsed=self.agent.toolview_collapsed, kind="result")
         msg.set_result(result, seq)
         msg.add_class("tool-result")
         if await self._safe_mount(msg):
@@ -2775,26 +2802,50 @@ class AgentTUI(App):
             await self._scroll_if_at_bottom(was_at_bottom)
 
     async def _replay_loaded_messages(self) -> None:
-        """Replay loaded messages into the chat window after /load command.
+        """Replay loaded messages into the chat window after a resume or /load.
 
-        Clears the chat window and repopulates it with messages from the
-        loaded context, showing user messages, assistant messages, and
-        tool call/result pairs.
+        Only the LAST ``MAX_CHAT_MESSAGES`` messages are mounted - the same
+        window a live session keeps (see _trim_chat). A loaded save can hold
+        hundreds of messages, and mounting all of them to display the last
+        few pays the O(tree) mount cost the cap exists to avoid: the cost is
+        per-mount and grows with the tree, so a 300-message replay is the
+        slowness, not just the clutter. ``/rebuild`` remains the deliberate
+        "show me everything" path.
         """
-        # Clear the chat window
         if not self._chat_ready():
             return
+
+        messages = self.agent.messages
+        shown = list(messages)[-MAX_CHAT_MESSAGES:]
+        hidden = len(messages) - len(shown)
+
         with self._cap_suspended():
-            await self._chat.remove_children()
+            try:
+                await self._chat.remove_children()
+            except Exception:
+                pass
 
-            # Get messages from agent
-            messages = self.agent.messages
-
-            if not messages:
+            if not shown:
                 await self._write_system("[dim]No messages in history[/]")
                 return
 
-            await self._rebuild_from_messages(messages)
+            await self._rebuild_from_messages(shown)
+
+        # Enforce the cap explicitly, outside the suspension. One message can
+        # render as SEVERAL widgets (reasoning, content, a tool call plus its
+        # result), so a window of MAX_CHAT_MESSAGES messages can still be over
+        # the cap - and with nothing hidden there is no status line below to
+        # trigger a trim. A no-op when the tree is already small enough.
+        await self._trim_chat()
+
+        if hidden:
+            # Say how much HISTORY there is, not how much is on screen: the
+            # widget count is not the message count, and the exact number
+            # would be a lie after the trim above.
+            await self._write_system(
+                f"{len(messages)} messages in history - showing the most"
+                " recent window (/rebuild for all)"
+            )
 
     async def _rebuild_chat(self) -> None:
         """Rebuild the chat window from message history (/rebuild command).
@@ -2825,17 +2876,19 @@ class AgentTUI(App):
 
         Shared by _replay_loaded_messages and _rebuild_chat.
 
-        CALLERS MUST WRAP THIS IN ``_cap_suspended()``: a rebuild is the
-        deliberate "show me everything" path, so it must not trim itself back
-        to MAX_CHAT_MESSAGES as it goes. The suspension lives in the callers
-        rather than here because each of them also mounts a status line
-        afterwards, and that line goes through _safe_mount like any other
-        widget - a suspension that ended at the end of THIS method would let
-        the status line trim the rebuild straight back down.
+        CALLERS MUST WRAP THIS IN ``_cap_suspended()`` so the mount loop does
+        not trim as it goes: a half-built tree is not a decision, and each
+        caller decides the final window itself - ``_rebuild_chat`` shows
+        everything, ``_replay_loaded_messages`` trims to MAX_CHAT_MESSAGES
+        once the window is mounted. The suspension lives in the callers rather
+        than here because each of them also mounts a status line afterwards,
+        and that line goes through _safe_mount like any other widget - a
+        suspension that ended at the end of THIS method would let the status
+        line trim the rebuild straight back down.
 
         Renders user messages, assistant content (StreamingMessage with
         markdown), reasoning blocks (ReasoningMessage, folded per the
-        /reasoning setting), and tool call/result pairs (ToolWidget, folded
+        /thinking setting), and tool call/result pairs (ToolWidget, folded
         per the /toolview setting).
         """
         # Track tool calls so we can pair them with results
@@ -3004,6 +3057,66 @@ class AgentTUI(App):
     def _show_info_pane(self) -> None:
         """Show the info pane."""
         self._info_pane.styles.display = "block"
+
+    # ── The selection panel (one occupant of the info-pane slot) ─────────
+
+    async def open_selection(
+        self,
+        prompt: str,
+        options,
+        mode: str = "single",
+        allow_text: bool = True,
+        note: str | None = None,
+    ) -> dict | None:
+        """Ask the user to choose. Returns ``{"selected", "text"}`` or None.
+
+        THE entry point for every caller: ``/mcp`` and ``/tools`` now, the
+        planned agent-facing "ask the user" tool later. It owns the slot and
+        the lifecycle; the widget itself (ui/select_panel.py) is product-blind.
+
+        ``note`` is an extra line of context for the footer, for something the
+        CALLER knows and the widget cannot - e.g. that the answer will not take
+        effect until the next message. It is appended to the key hints.
+
+        One occupant only: the info pane hides for the duration and comes back
+        afterwards if it had content, so the chat loses one pane's height, not
+        two. The panel is removed on close - a widget that lived for the whole
+        session would work against the chat's widget cap.
+        """
+        if self._select_panel is not None:
+            return None  # already asking; one question at a time
+
+        panel = SelectionPanel(
+            prompt, options, mode=mode, allow_text=allow_text, note=note
+        )
+        self._select_panel = panel
+        self._select_future = asyncio.get_running_loop().create_future()
+
+        # Remember the pane so it can come back, then yield the slot.
+        pane_was_visible = self._info_pane.styles.display != "none"
+        self._hide_info_pane()
+        input_field = self.query_one("#input-field", ChatTextArea)
+        input_field.disabled = True
+        try:
+            await self.mount(panel, before=self._info_pane)
+            panel.focus()
+            return await self._select_future
+        finally:
+            self._select_panel = None
+            self._select_future = None
+            try:
+                await panel.remove()
+            except Exception:
+                pass  # already unmounted (shutdown)
+            input_field.disabled = False
+            if pane_was_visible:
+                self._show_info_pane()
+            self.call_later(input_field.focus)
+
+    def on_selection_panel_done(self, message) -> None:
+        """The panel answered (or was cancelled): hand it to the awaiter."""
+        if self._select_future is not None and not self._select_future.done():
+            self._select_future.set_result(message.result)
 
     def _hide_info_pane(self) -> None:
         """Hide the info pane and save state for toggle-reopen."""
@@ -3406,7 +3519,9 @@ class AgentTUI(App):
         # Focus name (session identity; hidden when unset)
         focus_name = self.agent._session_focus_name
         focus_info = f" | focus: {focus_name}" if focus_name else ""
-        left_side = f"{spinner} {status_text} | {model_display}{focus_info}{queue_info}".strip()
+        left_side = (
+            f"{spinner} {status_text} | {model_display}{focus_info}{queue_info}".strip()
+        )
         self._status_left.update(left_side)
 
         # Update right side (duration, context, mcp, tools, tps)
@@ -3499,8 +3614,14 @@ class AgentTUI(App):
             # Log the anomaly but don't display it
             if is_debug_enabled():
                 log_tps_event("sanity_check_failed", {"absurd_tps": self._last_tps})
-        # Build right side: dur: | Ctx: | trn: | mcp: | jnl: | pol: | Tools: | tps:
-        right_side = f"{elapsed_str}{ctx_str}{trn_str}{mcp_str}{jnl_str}{pol_str}{tools_str}{tps_str}".strip()
+        # Reasoning effort (only when overridden - "off" is the default state and
+        # stays hidden, same convention as trn:)
+        rsn_str = ""
+        if getattr(self.agent, "reasoning_effort_level", "off") != "off":
+            rsn_str = f" | rsn: {self.agent.reasoning_effort_level}"
+
+        # Build right side: dur: | Ctx: | trn: | mcp: | jnl: | pol: | rsn: | Tools: | tps:
+        right_side = f"{elapsed_str}{ctx_str}{trn_str}{mcp_str}{jnl_str}{pol_str}{rsn_str}{tools_str}{tps_str}".strip()
         self._status_right.update(right_side)
 
     def watch_status(self, old: str, new: str) -> None:
@@ -3585,19 +3706,34 @@ class AgentTUI(App):
         if text.startswith("/"):
             self._handle_command(text)
         else:
-            # Check for interrupt (!! at start) or priority (! at start) markers
+            # Check for interrupt (!! at start), priority (! at start) or
+            # one-shot no-reasoning (? at start) markers.
             if text.startswith("!!"):
                 interrupt = True
                 priority = True
                 message_text = text[2:].strip()
+                reasoning_once = None
             elif text.startswith("!"):
                 interrupt = False
                 priority = True
                 message_text = text[1:].strip()
+                reasoning_once = None
+            elif text.startswith("?") and text[1:].strip():
+                # One-shot quick value for THIS message only ("?What did you
+                # mean by X"). A bare "?" is literal text. The quick dial
+                # (default :nothink) is set via /reasoning quick; "off" sends no
+                # parameter (resolved to None in _resolve_reasoning_effort).
+                interrupt = False
+                priority = False
+                message_text = text[1:].strip()
+                reasoning_once = getattr(
+                    self.agent, "reasoning_quick_level", DEFAULT_QUICK_VALUE
+                )
             else:
                 interrupt = False
                 priority = False
                 message_text = text
+                reasoning_once = None
 
             # "!!" or "!" ALONE promotes the most recently queued item
             # instead of queueing an empty one.
@@ -3616,7 +3752,9 @@ class AgentTUI(App):
                 self.call_later(self._show_queue)
 
             # Send message to agent (ITEM_STARTED handler will show in chat when processed)
-            asyncio.create_task(self._send_message(message_text, priority, interrupt))
+            asyncio.create_task(
+                self._send_message(message_text, priority, interrupt, reasoning_once)
+            )
 
     def on_chat_text_area_history_previous(
         self, event: ChatTextArea.HistoryPrevious
@@ -3665,7 +3803,11 @@ class AgentTUI(App):
         input_field.insert(cmd if cmd is not None else "")
 
     async def _send_message(
-        self, text: str, priority: bool = False, interrupt: bool = False
+        self,
+        text: str,
+        priority: bool = False,
+        interrupt: bool = False,
+        reasoning_once: str | None = None,
     ) -> None:
         """Send a message to the agent.
 
@@ -3673,9 +3815,16 @@ class AgentTUI(App):
             text: The message text
             priority: If True, add to front of queue
             interrupt: If True, interrupt agent loop (implies priority)
+            reasoning_once: One-shot reasoning_effort for this message's turn
+                (the `?` prefix); None = use the session level
         """
         expanded = expand_file_mentions(text)
-        await self.agent.add_message(expanded, priority=priority, interrupt=interrupt)
+        await self.agent.add_message(
+            expanded,
+            priority=priority,
+            interrupt=interrupt,
+            reasoning_once=reasoning_once,
+        )
 
     def _promote_latest(self, interrupt: bool) -> None:
         """Promote the most recently queued item (a bare "!"/"!!" submit).
@@ -3748,6 +3897,20 @@ class AgentTUI(App):
         if mcp_action:
             asyncio.create_task(self._run_mcp_action(mcp_action))
 
+        # /mcp configure: the panel IS the TUI's half of this command. The
+        # handler returned the non-interactive text for front-ends that have
+        # no panel, so open the panel INSTEAD of rendering that - hence the
+        # `return True` (handled).
+        if result.data.get("mcp_configure"):
+            asyncio.create_task(self._run_mcp_configure())
+            return True
+
+        # /tools configure: same contract as /mcp configure - the panel IS the
+        # TUI's half of the command, so the handler's text is not rendered.
+        if result.data.get("tools_configure"):
+            asyncio.create_task(self._run_tools_configure())
+            return True
+
         # /new_session: the wipe is always deferred through the queue, so it
         # lands at a safe boundary. The chat display is reset by the
         # MESSAGES_CLEARED handler, not here.
@@ -3794,9 +3957,7 @@ class AgentTUI(App):
             colour = "yellow"
         else:
             colour = "green"
-        self._update_info_content(
-            f"[{colour}]{escape_markup_open(result.message)}[/]"
-        )
+        self._update_info_content(f"[{colour}]{escape_markup_open(result.message)}[/]")
         if result.pane:
             self._info_pane_mode = result.pane
         if result.refresh_status:
@@ -3847,9 +4008,7 @@ class AgentTUI(App):
             arg = args.strip()
             if arg.isdigit():
                 # Scoped re-render: clear display, show last N turns
-                asyncio.create_task(
-                    self._clear_and_show_last_n(int(arg))
-                )
+                asyncio.create_task(self._clear_and_show_last_n(int(arg)))
             elif arg:
                 asyncio.create_task(
                     self._write_system("Usage: /rebuild [N] — N = turns to show")
@@ -3860,7 +4019,8 @@ class AgentTUI(App):
             self._handle_pause_command()
         elif command == "resume":
             self._handle_resume_command()
-        elif command == "reasoning":
+        elif command == "thinking":
+            # kind "reasoning" is the internal/pins key; the command is /thinking
             self._handle_collapse_command("reasoning", args)
         elif command == "toolview":
             self._handle_collapse_command("toolview", args)
@@ -4173,8 +4333,140 @@ class AgentTUI(App):
         self._update_info_content(f"[{colour}]{escape_markup_open(message)}[/]")
         self.update_status()
 
+    async def _run_mcp_configure(self) -> None:
+        """`/mcp configure` - choose this project's MCP servers in the panel.
+
+        This method is the whole product-specific part of the panel: turn the
+        configured servers into rows, write the pins the user chose, and ask
+        for the change to be applied at the next turn. The widget itself
+        (ui/select_panel.py) knows nothing about MCP.
+
+        A tick that AGREES with the server's global ``enabled`` flag CLEARS the
+        pin rather than writing one, so "back to the global default" stays
+        reachable and the pins file stays minimal. Cancel writes nothing.
+        """
+        from agent13.config import get_config, mcp_server_state
+        from agent13.pins import get_mcp_pins, remove_mcp_pin, set_mcp_pin
+        from ui.select_panel import Choice
+
+        servers = list(get_config().mcp_servers)
+        if not servers:
+            await self._write_system("No MCP servers configured.")
+            return
+
+        pins = get_mcp_pins()
+        options = []
+        for server in servers:
+            on, source = mcp_server_state(server, pins)
+            options.append(
+                Choice(server.name, f"{'on' if on else 'off'} ({source})", on)
+            )
+
+        # allow_text=False: a server name cannot be invented here, so there is
+        # no "Other" row - only the choices and the Cancel row.
+        answer = await self.open_selection(
+            "MCP servers for this project", options, mode="multi", allow_text=False
+        )
+        if answer is None:
+            await self._write_system("MCP configure cancelled - nothing changed.")
+            return
+
+        wanted = set(answer["selected"] or [])
+        changes = []
+        for server in servers:
+            should_be_on = server.name in wanted
+            was_on, _source = mcp_server_state(server, pins)
+            if should_be_on == was_on:
+                continue
+            if should_be_on == server.enabled:
+                remove_mcp_pin(server.name)  # back to the global default
+            else:
+                set_mcp_pin(server.name, "on" if should_be_on else "off")
+            changes.append(f"{server.name}: {'on' if should_be_on else 'off'}")
+
+        if not changes:
+            await self._write_system("MCP servers unchanged.")
+            return
+        self.agent.mark_tool_config_dirty()
+        await self._write_system(
+            "MCP for this project - " + ", ".join(changes) +
+            "\napplies on your next message (that turn re-reads the full context)"
+        )
+
+    async def _run_tools_configure(self) -> None:
+        """`/tools configure` - choose this project's tools in the panel.
+
+        The product-specific half of the panel, exactly like /mcp configure:
+        turn the tools into rows, write the pins the user chose, and ask for
+        the change to be applied at the next turn. The widget knows nothing
+        about tools; the ROW SHAPE comes from ``commands.tool_rows`` so the
+        panel and the /tools listing cannot drift.
+
+        The rows include the tools of the CONNECTED MCP servers, named by
+        their URI (``mcp://<server>/<tool>``), which is also their pin key.
+
+        A tick that AGREES with the config filter CLEARS the pin rather than
+        writing one, so "back to the filter" stays reachable and the pins file
+        stays minimal. Cancel writes nothing.
+        """
+        from agent13.commands import tool_rows
+        from agent13.config import get_config, tool_state
+        from agent13.pins import remove_tool_pin, set_tool_pin
+        from ui.select_panel import Choice
+
+        config = get_config()
+        rows = tool_rows(self.agent)
+        if not rows:
+            await self._write_system("No built-in tools found.")
+            return
+
+        options = [Choice(name, label, on) for name, label, on in rows]
+
+        # A pin written a moment ago has NOT been applied yet, so the live tool
+        # list on screen is a turn out of date - and a server ticked on in
+        # /mcp configure has no tools to list until it applies. The panel
+        # cannot show what it does not have; it can say so. `is True` and not
+        # a truthiness test: a stub agent's MagicMock attribute is truthy.
+        pending = getattr(self.agent, "tool_config_dirty", False) is True
+        answer = await self.open_selection(
+            "Tools for this project",
+            options,
+            mode="multi",
+            allow_text=False,
+            note="pending change applies next message" if pending else None,
+        )
+        if answer is None:
+            await self._write_system("Tools configure cancelled - nothing changed.")
+            return
+
+        wanted = set(answer["selected"] or [])
+        changes = []
+        for name, _label, was_on in rows:
+            should_be_on = name in wanted
+            if should_be_on == was_on:
+                continue
+            # What the config filter alone says (no pin): a tick that AGREES
+            # with it needs no pin at all.
+            global_on = tool_state(
+                name, config.enabled_tools, config.disabled_tools
+            )[0]
+            if should_be_on == global_on:
+                remove_tool_pin(name)  # back to the config filter
+            else:
+                set_tool_pin(name, "on" if should_be_on else "off")
+            changes.append(f"{name}: {'on' if should_be_on else 'off'}")
+
+        if not changes:
+            await self._write_system("Tools unchanged.")
+            return
+        self.agent.mark_tool_config_dirty()
+        await self._write_system(
+            "Tools for this project - " + ", ".join(changes) +
+            "\napplies on your next message (that turn re-reads the full context)"
+        )
+
     def _handle_collapse_command(self, kind: str, args: str) -> None:
-        """Handle /reasoning and /toolview - fold a widget family (display)."""
+        """Handle /thinking and /toolview - fold a widget family (display)."""
         from agent13.commands import execute_collapse
 
         current = (
@@ -4490,6 +4782,20 @@ class AgentTUI(App):
             was_at_bottom = self._is_at_bottom()
 
             if message.is_reasoning:
+                # Verification guard: reasoning content arriving on a stream
+                # that sent reasoning_effort="none" means the back-end ignored
+                # the parameter. Surface once; never fail the turn.
+                if (
+                    self.agent.reasoning_effort_sent == "none"
+                    and not self._rsn_none_warned
+                ):
+                    self._rsn_none_warned = True
+                    self.notify(
+                        "Model reasoned despite reasoning_effort=none -"
+                        " templates differ (some clamp to a floor, GLM"
+                        " remaps it); see /reasoning quick",
+                        severity="warning",
+                    )
                 # Determine title based on source (reflection vs normal thinking)
                 title = "Reflecting" if message.source == "reflection" else "Thinking"
                 # Start reasoning widget if not already in reasoning phase
@@ -4895,7 +5201,12 @@ class AgentTUI(App):
                     partial += "\n" + lines[end_row][:end_col]
 
                 self._start_completion(
-                    input_field, completion_type, partial, current_text, start_loc, end_loc
+                    input_field,
+                    completion_type,
+                    partial,
+                    current_text,
+                    start_loc,
+                    end_loc,
                 )
 
             # Re-focus input after Tab handling
@@ -5003,7 +5314,9 @@ class AgentTUI(App):
         and the match list for every other context. A partial that is already
         a complete entry leaves Tab inert: see plan_completion.
         """
-        matches = self._get_completions_for_context(completion_type, partial, current_text)
+        matches = self._get_completions_for_context(
+            completion_type, partial, current_text
+        )
         level = []
         if completion_type == "@filename":
             level = filename_completion_scan(partial)[1]
@@ -5099,6 +5412,13 @@ class AgentTUI(App):
 
     def action_interrupt(self) -> None:
         """Handle ESC key - cancel the running agent task."""
+        # ESC is INERT while a selection panel is open. The first design had
+        # it close the panel and then run the interrupt below, so cancelling a
+        # question ALSO killed the turn underneath it - the user hit exactly
+        # that live (2026-11-29). The panel is cancelled from its own Cancel
+        # row instead: a row cannot leak a keystroke to the agent.
+        if self._select_panel is not None:
+            return
         # Only cancel if actively processing a message (not just waiting idle)
         if self.processing and not self._interrupt_requested:
             self._interrupt_requested = True

@@ -1011,3 +1011,72 @@ class TestWaitEndedEvent:
 
         ended = [d for n, d in events if n == AgentEvent.POLITE_WAIT_ENDED]
         assert ended == [{"reason": "paused"}]
+
+
+# ---------------------------------------------------------------------------
+# The Agent-side wiring: a wait ends when the item it is FOR leaves the queue
+# ---------------------------------------------------------------------------
+
+
+class TestCancelCheckSeesTheQueue:
+    """`/delete q` during a polite wait must END the wait (2026-12-09).
+
+    `Agent.set_polite` builds the lock's `cancel_check`; it now also asks
+    whether the item the wait is FOR is still in the queue. These pin that
+    wiring. The end-to-end behaviour - the run loop waking and going idle
+    while the OTHER agent still holds the lock - is in
+    test_polite_integration.py.
+    """
+
+    def _agent_with_lock(self):
+        from unittest.mock import MagicMock
+
+        from agent13.core import Agent
+
+        agent = Agent(MagicMock(), model="test-model")
+        agent.set_polite(interval=0.05, provider="wait_item_test")
+        return agent
+
+    def test_no_awaited_item_never_cancels(self, config_dir):
+        """A mid-turn wait names no item; the queue cannot end it."""
+        agent = self._agent_with_lock()
+
+        assert agent._polite_wait_item is None
+        assert agent.polite_lock._cancel_check() is False
+
+    def test_a_queued_awaited_item_does_not_cancel(self, config_dir):
+        agent = self._agent_with_lock()
+        agent.queue.add("waiting for the lock")
+        agent._polite_wait_item = agent.queue.items[0]
+
+        assert agent.polite_lock._cancel_check() is False
+
+    def test_a_deleted_awaited_item_cancels(self, config_dir):
+        agent = self._agent_with_lock()
+        agent.queue.add("doomed")
+        agent._polite_wait_item = agent.queue.items[0]
+
+        agent.queue.remove_at(1)
+
+        assert agent._polite_waited_item_is_gone() is True
+        assert agent.polite_lock._cancel_check() is True
+
+    def test_another_item_leaving_does_not_cancel(self, config_dir):
+        """Only the item the wait is FOR ends it."""
+        agent = self._agent_with_lock()
+        agent.queue.add("the one we wait for")
+        agent.queue.add("somebody else's")
+        agent._polite_wait_item = agent.queue.items[0]
+
+        agent.queue.remove_at(2)
+
+        assert agent.polite_lock._cancel_check() is False
+
+    def test_a_re_key_still_cancels(self, config_dir):
+        """The generation rule has to survive the new clause."""
+        agent = self._agent_with_lock()
+        old_lock = agent.polite_lock
+
+        agent.set_polite(interval=0.05, provider="another_key")
+
+        assert old_lock._cancel_check() is True

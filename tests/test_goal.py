@@ -20,12 +20,14 @@ import pytest
 from agent13 import goal as goal_rules
 from agent13.commands import execute_grind
 from agent13.core import Agent, AgentStatus
+from agent13.durable_records import DurableRecords
 from agent13.events import AgentEvent
 from agent13.message_history import is_turn_start
 from agent13.persistence import load_context, save_context
 from agent13.prompts import (
     AUTO_CONTEXT_CONTINUE_HINT,
     AUTO_CONTEXT_RECORD_FRESH_HINT,
+    AUTO_CONTEXT_RECORD_USER_HINT,
     GOAL_ITEM,
     GOAL_ITEM_RECORD_FALLBACK,
     GOAL_QUESTION_ALL_BLOCKED,
@@ -79,6 +81,26 @@ def make_agent(record=RECORD, mtime=1_000_000.0):
     agent.emit = AsyncMock()
     agent.durable_records.read_record_file = MagicMock(return_value=record)
     agent.durable_records.records_mtime = MagicMock(return_value=mtime)
+    return agent
+
+
+def owner_agent(owner="agent", **kwargs):
+    """An agent whose journal walk-back reports this owner.
+
+    The WALK is stubbed, not the tag parser: the parsing lives in
+    tests/test_truth_select.py (TestBBlockOwner) and the walk-back in
+    tests/test_durable_records.py (TestBOwnerWalkBack). What is under test
+    here is only which hint that owner selects - and, in
+    TestTheEdisonReplay, the whole path on a real journal file.
+    """
+    agent = make_agent(**kwargs)
+    agent.durable_records.b_owner_state = MagicMock(
+        return_value=(
+            owner,
+            "**b. NEXT SESSION, FIRST ACTION** - fix the panel.",
+            "## 2026-12-03 19:17 - a wrap-up",
+        )
+    )
     return agent
 
 
@@ -880,8 +902,7 @@ class TestPairDeletion:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# The chain restart
-# ─────────────────────────────────────────────────────────────────────────────
+# The chain restart - whose turn it is, and the hint that reads it ─────────────────────────────────────────────────────────────────────────────
 
 
 class TestChainRestartMessage:
@@ -920,6 +941,172 @@ class TestChainRestartMessage:
         agent.set_goal(3600, "ship it")
         agent.messages = [{"role": "user", "content": "SEED TEXT"}]
         assert "SEED TEXT" not in agent._goal_restart_message()
+
+
+class TestRestartHintOwner:
+    """Which hint the entry's owner selects, and the name logged beside it.
+
+    The tag exists because "work the top ticket" is the WRONG instruction when
+    the next action is the user's - on 2026-12-03 that contradiction sent the
+    agent to a rank-4 ticket and it replaced a workbook being tested.
+    """
+
+    def test_a_user_tagged_entry_gives_the_stand_by_hint(self):
+        agent = owner_agent("user")
+        assert agent._goal_restart_message() == AUTO_CONTEXT_RECORD_USER_HINT
+
+    def test_an_agent_tagged_entry_keeps_the_record_pointer(self):
+        """Untagged and (AGENT) are the same path - the default is unchanged."""
+        agent = owner_agent("agent")
+        assert agent._goal_restart_message() == AUTO_CONTEXT_RECORD_FRESH_HINT
+
+    def test_the_stand_by_hint_allows_an_unrelated_ticket(self):
+        """The rule is about TOUCHING, not relevance: an agent that stands
+        completely still through a long user-blocked stretch is its own
+        failure, and that is exactly when a grind runs."""
+        text = AUTO_CONTEXT_RECORD_USER_HINT
+        assert "an unrelated ticket is fine" in text
+        assert "do not modify artifacts their action depends on" in text
+        assert "work queue (top unblocked ticket first)" not in text
+
+    def test_an_armed_goal_still_prefixes_a_user_tagged_entry(self):
+        """The tag must not disarm the window: /grind's goal text still leads."""
+        agent = owner_agent("user")
+        agent.set_goal(3600, "ship it")
+        assert agent._goal_restart_message() == (
+            f"Goal: ship it\n{AUTO_CONTEXT_RECORD_USER_HINT}"
+        )
+
+    def test_the_logged_name_agrees_with_the_text_it_returns(self):
+        """(text, name) comes from ONE place, so restart_carry's hint field
+        cannot disagree with what was actually injected."""
+        for owner, name, text in (
+            ("user", "user", AUTO_CONTEXT_RECORD_USER_HINT),
+            ("agent", "fresh", AUTO_CONTEXT_RECORD_FRESH_HINT),
+        ):
+            agent = owner_agent(owner)
+            assert agent._restart_hint() == (text, name)
+
+    def test_no_record_names_the_continue_hint(self):
+        agent = make_agent(record="", mtime=0.0)
+        assert agent._restart_hint() == (AUTO_CONTEXT_CONTINUE_HINT, "continue")
+
+    def test_no_record_does_not_read_the_journal(self):
+        """The mtime guard comes first: no record, no walk. The journal is
+        megabytes on a long-running focus and the hint is built per restart."""
+        agent = make_agent(record="", mtime=0.0)
+        agent.durable_records.b_owner_state = MagicMock()
+        agent._restart_hint()
+        agent.durable_records.b_owner_state.assert_not_called()
+
+    def test_a_precomputed_owner_state_is_used_and_not_reread(self):
+        """The restart passes the state in, so the hint and the log describe
+        ONE read of the journal."""
+        agent = owner_agent("agent")
+        assert agent._restart_hint(("user", "b line", "src"))[1] == "user"
+        agent.durable_records.b_owner_state.assert_not_called()
+
+
+# The Edison replay - a RECORDING, not a prediction.
+#
+# The entry below is the real `## 2026-12-03 19:17` entry from the Edison
+# focus's journal
+# (~/Resilio/Documents/Customers/Edison/records/search_journal.md), b. block
+# VERBATIM and the other sections elided, with the (USER) tag applied exactly
+# as prompts.py now asks for. The session that restarted after it was sent to a
+# rank-4 ticket, and replaced the workbook Simon was testing at that moment.
+# Do not "tidy" the wording of the bullet - it is the evidence.
+
+EDISON_B_ACTION = (
+    "- Simon install-tests `WorkProgramTool-2026-12-03.zip` on the rolled-back "
+    "image (extract locally, run, choose the workbook), then it is published "
+    "to `shared/Edison/` - the check is the window opening and Preview listing "
+    "rows; if Explorer still refuses the share, copy the zip across with "
+    "cmd/PowerShell instead."
+)
+
+EDISON_ENTRY = (
+    "## 2026-12-03 19:17 - Sign-in timeout fixed; the 2026-12-03 build "
+    "packaged onto J:\n\n"
+    "**a. GOAL STATUS**\n"
+    "- Work Program calendar tool: BLOCKED - the build is done, gated and on "
+    "J:, but sending still waits on Edison's one admin consent click.\n\n"
+    "**b. NEXT SESSION, FIRST ACTION (USER)**\n"
+    f"{EDISON_B_ACTION}\n\n"
+    "**c. STATE AT HANDOFF**\n"
+    "- c188 is back on the DEV image; nothing published to shared/Edison/.\n"
+)
+
+
+class TestTheEdisonReplay:
+    """The whole path on the real bytes: journal file -> owner -> hint.
+
+    Model-free. The tag parsing is pinned in test_truth_select.py and the
+    walk-back in test_durable_records.py; this drives both through a real
+    journal file and asserts the instruction the restart would inject.
+    """
+
+    @staticmethod
+    def _agent(tmp_path, journal_text, truth_text=RECORD):
+        records = DurableRecords()
+        truth = tmp_path / "edison_current_truth.md"
+        truth.write_text(truth_text, encoding="utf-8")
+        journal = tmp_path / "edison_journal.md"
+        journal.write_text(journal_text, encoding="utf-8")
+        records.truth_path = str(truth)
+        records.journal_path = str(journal)
+        agent = Agent(client=MagicMock(), model="test-model")
+        agent._llm_turn = AsyncMock()
+        agent.emit = AsyncMock()
+        agent.durable_records = records
+        return agent
+
+    def test_the_restart_stands_by_instead_of_choosing_a_ticket(self, tmp_path):
+        agent = self._agent(tmp_path, EDISON_ENTRY)
+
+        owner, line, source = agent.durable_records.b_owner_state()
+
+        assert owner == "user"
+        # The b. line is logged verbatim, which is what makes a recurrence
+        # readable in the retro.
+        assert "install-tests" in line and "choose the workbook" in line
+        assert source.startswith("## 2026-12-03 19:17")
+        assert agent._restart_hint(owner_state=(owner, line, source)) == (
+            AUTO_CONTEXT_RECORD_USER_HINT,
+            "user",
+        )
+
+    def test_without_the_tag_the_same_entry_still_sends_it_to_the_tickets(
+        self, tmp_path
+    ):
+        """The counterfactual, and the defect: this is the hint that was
+        injected on 2026-12-03, on the same bytes minus one parenthetical."""
+        untagged = EDISON_ENTRY.replace("FIRST ACTION (USER)", "FIRST ACTION")
+        assert untagged != EDISON_ENTRY
+
+        agent = self._agent(tmp_path, untagged)
+
+        text, name = agent._restart_hint()
+
+        assert name == "fresh"
+        assert text == AUTO_CONTEXT_RECORD_FRESH_HINT
+        assert "top unblocked ticket first" in text
+
+    def test_the_tag_is_read_from_the_newest_entry_that_has_a_b_heading(
+        self, tmp_path
+    ):
+        """A manual mid-turn note appended after the wrap-up (no b. heading at
+        all) must not hide the owner: the walk steps back to the wrap-up."""
+        agent = self._agent(
+            tmp_path,
+            EDISON_ENTRY
+            + "\n## 2026-12-03 19:40 - a note mid-turn\n\nno b. heading here\n",
+        )
+
+        owner, _line, source = agent.durable_records.b_owner_state()
+
+        assert owner == "user"
+        assert source.startswith("## 2026-12-03 19:17")
 
 
 class TestChainBudget:
@@ -1281,6 +1468,35 @@ class TestAskLogging:
 
         ask = only(events, "goal_ask")[0]
         assert ask["for_user_source_age_s"] is None
+
+    @pytest.mark.asyncio
+    async def test_the_ask_logs_whether_the_record_moved_after_the_entry(self):
+        """The same items go into the question, so the same staleness argument
+        applies - and this event fires with truth_index on OR off, unlike
+        tps_truth_seed, which makes it the flag's second, independent home.
+
+        LOG ONLY: the question's text is deliberately untouched (its preamble
+        is mechanical and the grind's parse reads it).
+        """
+        agent = make_agent()
+        agent.set_goal(3600, "ship it")
+        agent.durable_records.for_user_record_moved = MagicMock(return_value=True)
+        with captured_goal_events() as events:
+            await agent._goal_ask()
+
+        ask = only(events, "goal_ask")[0]
+        assert ask["for_user_record_moved"] is True
+
+    @pytest.mark.asyncio
+    async def test_the_ask_logs_FALSE_when_the_record_did_not_move(self):
+        """Logged true OR false, so a silent detector is visible in the log."""
+        agent = make_agent()
+        agent.set_goal(3600, "ship it")
+        with captured_goal_events() as events:
+            await agent._goal_ask()
+
+        ask = only(events, "goal_ask")[0]
+        assert ask["for_user_record_moved"] is False
 
 
 class TestAnswerLogging:

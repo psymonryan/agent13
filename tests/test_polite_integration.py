@@ -18,7 +18,7 @@ from werkzeug.wrappers import Response
 
 from agent13.core import Agent
 from agent13.events import AgentEvent
-from agent13.commands import execute_polite
+from agent13.commands import execute_polite, run_command
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +147,26 @@ async def _wait_for_lock_released(lock, timeout: float = 5.0) -> bool:
             return True
         await asyncio.sleep(0.05)
     return not lock.is_held()
+
+
+async def _wait_for(predicate, timeout: float = 5.0, what: str = "condition") -> None:
+    """Poll until *predicate* holds, or fail naming what never happened.
+
+    Never a fixed sleep: the burn scars in AGENTS.md are all sleeps that
+    happened to be long enough on the machine they were written on.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+async def _wait_for_event(coll, event_type, timeout: float = 5.0) -> None:
+    await _wait_for(
+        lambda: coll.has(event_type), timeout=timeout, what=str(event_type)
+    )
 
 
 class EventCollector:
@@ -737,11 +757,12 @@ async def test_cancel_polite_wait_keeps_item_in_queue(mock_server, isolated_conf
 
 @pytest.mark.asyncio
 async def test_delete_queue_item_during_polite_wait(mock_server, isolated_config):
-    """Deleting a queue item during polite wait releases the lock and skips it.
+    """Deleting a queue item during polite wait skips it and frees the agent.
 
-    While the agent is waiting for the polite lock, /delete q 1 should
-    remove the pending item. The agent should then release the lock and
-    loop back without processing it.
+    While the agent is waiting for the polite lock, /delete q 1 removes the
+    pending item. Since 2026-12-09 the wait itself ENDS at that moment (the
+    item it was waiting for is gone); before that the agent waited for the
+    lock to free before noticing. Either way it must not process the item.
     """
     holder = _make_agent(mock_server, isolated_config)
     agent = _make_agent(mock_server, isolated_config)
@@ -770,8 +791,9 @@ async def test_delete_queue_item_during_polite_wait(mock_server, isolated_config
     assert removed.text == "doomed message"
     assert agent.queue.pending_count == 0
 
-    # Now release the holder's lock — agent will acquire, see item is gone,
-    # release the lock, and loop back to idle.
+    # Now release the holder's lock. The agent has already stopped waiting
+    # (the item it was waiting for is gone); releasing must change nothing:
+    # no acquire, no turn.
     holder.polite_lock.release()
     await asyncio.sleep(0.5)
 
@@ -833,6 +855,100 @@ async def test_delete_then_next_item_proceeds(mock_server, isolated_config):
 
     # The second item should have been processed
     assert coll.has(AgentEvent.ITEM_STARTED), "second item should have started"
+
+    agent.stop()
+    await asyncio.sleep(0.1)
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_last_item_ends_the_lock_wait(mock_server, isolated_config):
+    """The wait ends when the item goes - NOT when the lock finally frees.
+
+    Wishlist (2026-12-09): while waiting for the polite lock, `/delete q last`
+    left the "wait: Ns" overlay and the status bar up until the OTHER agent
+    released, because the deletion was only noticed after acquire() returned.
+    The holder here never releases, so this can only pass if the wait itself
+    ends.
+    """
+    holder = _make_agent(mock_server, isolated_config)
+    agent = _make_agent(mock_server, isolated_config)
+
+    coll = EventCollector()
+    agent.on_event(coll.make_handler())
+
+    holder.set_polite(interval=0.05)
+    agent.set_polite(interval=0.05)
+
+    # Hold the lock - and never release it.
+    await holder.polite_lock.acquire()
+
+    agent.queue.add("doomed message")
+    task = asyncio.create_task(agent.run())
+    await _wait_for_event(coll, AgentEvent.POLITE_WAITING)
+
+    result = run_command("delete", agent, "q 1")
+    assert result.success
+    assert agent.queue.pending_count == 0
+
+    # The whole point: idle with the lock still held by the other agent.
+    await _wait_for(lambda: agent.is_idle, what="the agent to stop waiting")
+    assert holder.polite_lock.is_held(), "the holder never released"
+
+    assert coll.has(AgentEvent.POLITE_WAIT_ENDED), "the overlay needs an event"
+    assert not coll.has(AgentEvent.ITEM_STARTED), "nothing should have started"
+
+    agent.stop()
+    await asyncio.sleep(0.1)
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_the_ended_wait_does_not_re_enter_acquire(mock_server, isolated_config):
+    """The cancel must END the wait, not loop back into acquire().
+
+    Falling through to `continue` in _acquire_polite's PoliteCancelled
+    handler would raise again on the very next tick with no await in between
+    - the shape of the 2026-11-28 100%-CPU spin. One attempt is the proof.
+    """
+    holder = _make_agent(mock_server, isolated_config)
+    agent = _make_agent(mock_server, isolated_config)
+
+    coll = EventCollector()
+    agent.on_event(coll.make_handler())
+
+    holder.set_polite(interval=0.05)
+    agent.set_polite(interval=0.05)
+    await holder.polite_lock.acquire()
+
+    attempts = []
+    real_acquire = agent.polite_lock.acquire
+
+    async def counting_acquire():
+        attempts.append(1)
+        return await real_acquire()
+
+    agent.polite_lock.acquire = counting_acquire
+
+    agent.queue.add("doomed message")
+    task = asyncio.create_task(agent.run())
+    await _wait_for_event(coll, AgentEvent.POLITE_WAITING)
+    assert len(attempts) == 1
+
+    run_command("delete", agent, "q 1")
+    await _wait_for(lambda: agent.is_idle, what="the agent to stop waiting")
+
+    assert len(attempts) == 1, "the wait must not re-enter acquire()"
 
     agent.stop()
     await asyncio.sleep(0.1)

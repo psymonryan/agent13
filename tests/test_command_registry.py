@@ -328,12 +328,21 @@ class TestAgentSettingHandlers:
         assert agent.remove_reasoning is False
         assert "preserved between turns" in result.message
 
-    def test_remove_reasoning_no_args_toggles(self):
+    def test_remove_reasoning_no_args_reports(self):
+        # A bare invocation REPORTS now (it used to toggle). The status path
+        # reads the real pins file and config, so only the value line is
+        # asserted here - the pin/config lines are covered in
+        # tests/test_remove_api_reasoning.py, which isolates both.
         agent = self._agent()
-        assert C.run_command("remove-api-reasoning", agent, "").message.endswith("on")
-        assert agent.remove_reasoning is True
-        assert C.run_command("remove-api-reasoning", agent, "").message.endswith("off")
+        result = C.run_command("remove-api-reasoning", agent, "")
+        assert result.success
+        assert "Remove API reasoning: off" in result.message
         assert agent.remove_reasoning is False
+
+        agent = self._agent(remove_reasoning=True)
+        result = C.run_command("remove-api-reasoning", agent, "")
+        assert "Remove API reasoning: on" in result.message
+        assert agent.remove_reasoning is True
 
     def test_remove_reasoning_invalid_shows_usage_and_current(self):
         agent = self._agent(remove_reasoning=True)

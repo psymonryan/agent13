@@ -1,18 +1,31 @@
 """Tests for token usage tracking in streaming responses."""
 
 import pytest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from agent13 import AgentEvent, AgentEventData
 from agent13.llm import stream_response_with_tools
 
 
 class MockUsage:
-    """Mock usage object for streaming chunk."""
+    """Mock usage object for streaming chunk.
 
-    def __init__(self, prompt_tokens=100, completion_tokens=50, total_tokens=150):
+    cached_tokens=None models a server that does not report prefix-cache
+    reuse (no prompt_tokens_details at all) - oMLX/llama.cpp do report it.
+    """
+
+    def __init__(
+        self,
+        prompt_tokens=100,
+        completion_tokens=50,
+        total_tokens=150,
+        cached_tokens=None,
+    ):
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
         self.total_tokens = total_tokens
+        if cached_tokens is not None:
+            self.prompt_tokens_details = SimpleNamespace(cached_tokens=cached_tokens)
 
 
 class MockDelta:
@@ -95,6 +108,61 @@ class TestStreamResponseWithToolsTokenUsage:
         assert usage_data["prompt_tokens"] == 10
         assert usage_data["completion_tokens"] == 5
         assert usage_data["total_tokens"] == 15
+
+    @pytest.mark.asyncio
+    async def test_cached_tokens_carried_when_server_reports_them(self):
+        """Prefix-cache reuse rides the token_usage event when reported.
+
+        It is the one number that separates a cheap mode switch from a full
+        prompt reprocess, so it must survive the plumbing into the event.
+        """
+        chunks = [
+            MockChunk(delta=MockDelta(content="Hello")),
+            MockChunk(
+                usage=MockUsage(
+                    prompt_tokens=1000,
+                    completion_tokens=5,
+                    total_tokens=1005,
+                    cached_tokens=996,
+                )
+            ),
+        ]
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(return_value=MockStream(chunks))
+
+        events = []
+        async for event in stream_response_with_tools(
+            mock_client,
+            model="test-model",
+            messages=[{"role": "user", "content": "Hi"}],
+        ):
+            events.append(event)
+
+        usage_data = [e for e in events if e[0] == "token_usage"][0][1]
+        assert usage_data["cached_tokens"] == 996
+
+    @pytest.mark.asyncio
+    async def test_cached_tokens_none_when_server_omits_them(self):
+        """A server that reports no prompt_tokens_details yields None, not a crash."""
+        chunks = [
+            MockChunk(delta=MockDelta(content="Hello")),
+            MockChunk(usage=MockUsage()),
+        ]
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(return_value=MockStream(chunks))
+
+        events = []
+        async for event in stream_response_with_tools(
+            mock_client,
+            model="test-model",
+            messages=[{"role": "user", "content": "Hi"}],
+        ):
+            events.append(event)
+
+        usage_data = [e for e in events if e[0] == "token_usage"][0][1]
+        assert usage_data["cached_tokens"] is None
 
     @pytest.mark.asyncio
     async def test_no_token_usage_without_usage_data(self):

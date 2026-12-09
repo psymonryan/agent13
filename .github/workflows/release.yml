@@ -37,6 +37,32 @@ jobs:
           /tmp/audit-venv/bin/pip install pip-audit dist/*.whl
           /tmp/audit-venv/bin/pip-audit
 
+      - name: Smoke test the built wheel
+        run: |
+          # Install the exact artifact a user gets, in a clean venv, and RUN
+          # it. This is the step that would have caught httpx2 2.17 before a
+          # user did: the wheel built and audited fine, but died at startup
+          # because a floating transitive had moved. Note that
+          # `agent13 --list-providers` cannot catch that class - it exits
+          # before create_client - so this starts the real client.
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --upgrade pip
+          /tmp/smoke-venv/bin/pip install dist/*.whl
+          /tmp/smoke-venv/bin/agent13 --version
+          /tmp/smoke-venv/bin/python - <<'PY'
+          import importlib.metadata as md
+
+          from agent13.config import create_client
+
+          create_client("http://127.0.0.1:1/v1", "smoke-test-key")
+          print("create_client OK")
+
+          requires = md.requires("agent13") or []
+          loose = [r for r in requires if "==" not in r and "extra ==" not in r]
+          assert not loose, f"unpinned runtime dependencies: {loose}"
+          print(f"{len(requires)} runtime requirements, all exact pins")
+          PY
+
       - name: Download artifacts
         uses: actions/download-artifact@v5
         with:

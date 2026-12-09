@@ -48,6 +48,23 @@ AUTO_CONTEXT_RECORD_FRESH_HINT = (
     "ticket first), and the last journal entry's \"b. NEXT SESSION, FIRST "
     "ACTION\" is the intended next step.]"
 )
+# The same pointer, when the entry's b. heading is tagged (USER): the next
+# action is not the agent's, so "work the queue" would be the wrong
+# instruction - and on 2026-12-03 it WAS the wrong instruction. The agent read
+# the record, saw that the next step was Simon's install test, and the hint
+# sent it to the tickets instead; it resolved the conflict by finding work it
+# could do alone and replaced a workbook that was being tested at that moment.
+# The rule is about TOUCHING, not about relevance: an unrelated ticket is
+# allowed, because an agent that stands completely still through a long
+# user-blocked stretch is its own failure (and that is when a grind runs).
+AUTO_CONTEXT_RECORD_USER_HINT = (
+    "[Context was compacted mid-turn. The durable record is current and it is "
+    "authoritative: its section 6 tickets are the work queue, but the last "
+    "journal entry's \"b. NEXT SESSION, FIRST ACTION\" is the USER's - the work "
+    "is waiting on them. Stand by, or work only on what does not touch it: an "
+    "unrelated ticket is fine; do not modify artifacts their action depends "
+    "on.]"
+)
 
 # --- the goal window (/grind) ----------------------------------------------
 #
@@ -376,6 +393,13 @@ DEFAULT_REPORT_AND_COMPACT_PROMPT = (
     "      TOP UNBLOCKED open ticket (truths file section 6), plus the check\n"
     "      that proves it worked. If the user agreed a plan or a priority this\n"
     "      session, this is that agreement's first step.\n"
+    "      When the next action is the USER's - a NEEDS USER ticket, or a step\n"
+    "      only they can take - write (USER) straight after ACTION and put\n"
+    "      THEIR action in the sentence. The next session reads that tag and is\n"
+    "      told to stand by instead of starting ticket work, so tag it even\n"
+    "      when you can see other work you could do: a session that was waiting\n"
+    "      on the user must not restart into a different task. Untagged means\n"
+    "      (AGENT).\n"
     "   c. STATE AT HANDOFF - anything left running/in progress; exact versions\n"
     "      or hashes of artifacts you depend on; any environment state that must\n"
     "      persist.\n"

@@ -31,9 +31,13 @@ def _stack_key(frame) -> tuple:
 
 def _log_to_debug(text: str, held: float) -> None:
     try:
-        from agent13.debug_log import log_event
+        # log_event_always, not log_event: log_event no-ops unless the
+        # session was started with --debug, which made the watchdog mute in
+        # every ordinary session - it could detect a stall and never report
+        # it. Stall-class diagnostics must land regardless of the flag.
+        from agent13.debug_log import log_event_always
 
-        log_event(
+        log_event_always(
             "stall_watchdog",
             {"held_seconds": round(held, 1), "stack": text},
             level="ERROR",

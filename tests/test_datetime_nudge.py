@@ -173,7 +173,7 @@ class TestTurnStart:
         agent.queue.add("what is the status?")
         item = agent.queue.get_next()
 
-        async def noop(_polite_acquired=False):
+        async def noop(_polite_acquired=False, **kwargs):
             return None
 
         agent._llm_turn = noop
@@ -199,7 +199,7 @@ class TestTurnStart:
         agent.queue.add("what is the status?")
         item = agent.queue.get_next()
 
-        async def noop(_polite_acquired=False):
+        async def noop(_polite_acquired=False, **kwargs):
             return None
 
         agent._llm_turn = noop
@@ -215,7 +215,7 @@ class TestTurnStart:
         agent.queue.add("hello")
         item = agent.queue.get_next()
 
-        async def noop(_polite_acquired=False):
+        async def noop(_polite_acquired=False, **kwargs):
             return None
 
         agent._llm_turn = noop
@@ -325,7 +325,7 @@ class TestWrapUpCountsAsANudge:
     async def test_the_wrapup_refreshes_the_clock(self):
         agent = make_agent(datetime_nudge_seconds=3600)
 
-        async def noop(_polite_acquired=False):
+        async def noop(_polite_acquired=False, **kwargs):
             return None
 
         agent._llm_turn = noop
@@ -334,7 +334,7 @@ class TestWrapUpCountsAsANudge:
         agent._save_auto_context_snapshot = MagicMock()
         agent._report_and_compact_triggered = True
 
-        async def noop_check(_polite_acquired=False):
+        async def noop_check(_polite_acquired=False, **kwargs):
             return None
 
         agent._check_truth_file_size = noop_check
@@ -357,7 +357,7 @@ class TestWrapUpCountsAsANudge:
         agent = make_agent()
         seen = []
 
-        async def capture(_polite_acquired=False):
+        async def capture(_polite_acquired=False, **kwargs):
             seen.append(list(agent.messages))
 
         agent._llm_turn = capture
@@ -366,7 +366,7 @@ class TestWrapUpCountsAsANudge:
         agent._save_auto_context_snapshot = MagicMock()
         agent._report_and_compact_triggered = True
 
-        async def noop_check(_polite_acquired=False):
+        async def noop_check(_polite_acquired=False, **kwargs):
             return None
 
         agent._check_truth_file_size = noop_check

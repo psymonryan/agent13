@@ -50,7 +50,7 @@ class TestChainRepl:
         _output, agent = await run_scenario(["/chain", "/quit"])
         call = find_call(agent, "add_message")
         assert call is not None
-        _, text, _prio, _int, kind, data = call
+        _, text, _prio, _int, kind, data, _once = call
         assert text == "/chain"
         assert kind == "chain"
 

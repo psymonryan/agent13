@@ -12,6 +12,7 @@ At the auto-context threshold, when action = "report_and_compact" the agent:
 import asyncio
 import datetime
 import json
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -22,6 +23,8 @@ from agent13.events import AgentEvent
 from agent13.message_history import LOCAL_MSG_KEYS, is_turn_start
 from agent13.prompts import (
     AUTO_CONTEXT_CONTINUE_HINT,
+    AUTO_CONTEXT_RECORD_FRESH_HINT,
+    AUTO_CONTEXT_RECORD_USER_HINT,
     DEFAULT_REPORT_AND_COMPACT_PROMPT,
     DEFAULT_REPORT_AND_COMPACT_SUMMARY_PROMPT,
     resolve_report_and_compact_prompt,
@@ -1469,6 +1472,390 @@ class TestAutoContextChain:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+# ── the restart probe: what the record said, and what the session did next ────
+#
+# The question the restart-continuity work exists to answer is "does the
+# restarted session continue the work, or switch?". Nothing measured that
+# before 2026-12-03: the log recorded that a restart HAPPENED and nothing about
+# what followed. These are the two halves of the instrument - the record side
+# (`restart_carry`) and the action side (`first_action` / `first_write`) - and
+# both are log-only: no behaviour depends on either.
+
+RESTART_RECORD = """\
+# Current truth
+
+## 1. Findings
+
+### A topic
+- a fact
+
+## 6. Open tickets
+
+- Fix the flaky test - FIRST SEEN 2026-12-01. [observed 2026-12-01]
+- Rotate the key - FIRST SEEN 2026-12-01 - BLOCKED: needs the user.
+"""
+
+B_LINE = (
+    "b. NEXT SESSION, FIRST ACTION (USER)** - Simon install-tests "
+    "`WorkProgramTool-2026-12-03.zip` on the rolled-back image."
+)
+B_SOURCE = "## 2026-12-03 19:17 - Sign-in timeout fixed"
+
+
+@contextmanager
+def captured_events():
+    """Collect the tps events; every one of them is silent unless debug is on."""
+    events = []
+    with (
+        patch("agent13.core.is_debug_enabled", return_value=True),
+        patch(
+            "agent13.core.log_tps_event",
+            side_effect=lambda name, data: events.append((name, data)),
+        ),
+    ):
+        yield events
+
+
+def only(events, name):
+    return [data for event_name, data in events if event_name == name]
+
+
+def restart_agent(owner="user", **kwargs):
+    """An agent whose journal walk-back reports this owner, with a record.
+
+    The walk is stubbed - its own tests are in test_durable_records.py - and
+    the ticket counts come from a real record text through the real reader, so
+    the two halves of the event are exercised differently on purpose.
+    """
+    agent = make_agent(**kwargs)
+    agent.emit = AsyncMock()
+    agent.durable_records.records_mtime = MagicMock(return_value=1_000_000.0)
+    agent.durable_records.truth_path = "/tmp/focus_current_truth.md"
+    agent.durable_records.journal_path = "/tmp/focus_journal.md"
+    agent.durable_records.read_record_file = MagicMock(return_value=RESTART_RECORD)
+    agent.durable_records.capture_handoff = MagicMock()
+    agent.durable_records.b_owner_state = MagicMock(
+        return_value=(owner, B_LINE, B_SOURCE)
+    )
+    agent.durable_records.for_user_state = MagicMock(
+        return_value=(
+            ["the Explorer blocker", "the share"],
+            "## 2026-12-03 17:00 - earlier work",
+        )
+    )
+    return agent
+
+
+class TestRestartCarry:
+    """One `restart_carry` per restart, on BOTH restart paths.
+
+    The event is logged at the NUDGE site, which both kinds of restart reach:
+    `chat_cleared` True is the mechanical rebuild (report_and_compact), False
+    the compact-only continuation. Logging inside `_mechanical_restart` would
+    miss every compact-only restart - and compact is the default action.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_mechanical_path_logs_the_record_and_the_hint(self):
+        agent = restart_agent(
+            owner="user",
+            auto_context_threshold=1000,
+            auto_context_action="report_and_compact",
+            auto_context_chain=1,
+        )
+        agent.messages = []
+        agent._report_and_compact_triggered = True
+        agent._auto_context_triggered = True
+
+        with captured_events() as events:
+            await agent._run_auto_context_post_turn()
+
+        carries = only(events, "restart_carry")
+        assert len(carries) == 1
+        carry = carries[0]
+        assert carry == {
+            "path": "mechanical",
+            "next_owner": "user",
+            "hint": "user",
+            "b_line": B_LINE,
+            "b_source": B_SOURCE,
+            "carry_present": False,  # stage 2 (the inflight key) is not built
+            "carry_chars": 0,
+            "for_user_carried": 2,
+            "unblocked_tickets": 1,
+        }
+        # And the hint it recorded is the one actually injected.
+        assert AUTO_CONTEXT_RECORD_USER_HINT in [
+            m.get("content") for m in agent.messages
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_compact_only_path_logs_it_too(self):
+        """The default action. Nothing about this restart is mechanical, and
+        the nudge site is the only one both paths share."""
+        agent = restart_agent(
+            owner="agent",
+            auto_context_threshold=1000,
+            auto_context_action="compact",
+            auto_context_chain=1,
+        )
+        agent.compact_history = AsyncMock(return_value=(True, "Compacted"))
+        agent.messages = []
+        agent._auto_context_triggered = True
+
+        with captured_events() as events:
+            await agent._run_auto_context_post_turn()
+
+        carries = only(events, "restart_carry")
+        assert len(carries) == 1
+        assert carries[0]["path"] == "compact"
+        assert carries[0]["next_owner"] == "agent"
+        assert carries[0]["hint"] == "fresh"
+        assert AUTO_CONTEXT_RECORD_FRESH_HINT in [
+            m.get("content") for m in agent.messages
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_pre_turn_compaction_is_not_a_restart_and_logs_nothing(self):
+        """restart=False (the pre-turn path): no nudge, so no carry. The
+        instrument must be quiet when there was no restart, or "no event" stops
+        meaning anything."""
+        agent = restart_agent(
+            auto_context_threshold=1000,
+            auto_context_action="compact",
+            auto_context_chain=1,
+        )
+        agent.compact_history = AsyncMock(return_value=(True, "Compacted"))
+        agent.messages = []
+        agent._auto_context_triggered = True
+
+        with captured_events() as events:
+            await agent._run_auto_context_post_turn(restart=False)
+
+        assert only(events, "restart_carry") == []
+
+    @pytest.mark.asyncio
+    async def test_the_probe_is_armed_even_when_debug_logging_is_off(self):
+        """The measurement must not depend on --debug: the probe is set before
+        the is_debug_enabled() guard, so a session without the flag still
+        records what it did first."""
+        agent = restart_agent(
+            auto_context_threshold=1000,
+            auto_context_action="report_and_compact",
+            auto_context_chain=1,
+        )
+        agent.messages = []
+        agent._report_and_compact_triggered = True
+        agent._auto_context_triggered = True
+
+        with patch("agent13.core.is_debug_enabled", return_value=False):
+            await agent._run_auto_context_post_turn()
+
+        assert agent._restart_probe == {
+            "owner": "user",
+            "hint": "user",
+            "action": False,
+            "write": False,
+        }
+
+
+class TestRestartProbe:
+    """`first_action` / `first_write`: what the restarted session did FIRST.
+
+    `first_write` watches EVERY tool that can mutate, not just the two file
+    tools. `write_file` is `path.write_text` (text only), so the workbook
+    replaced on 2026-12-03 cannot have come from it - it came from a script run
+    through `command`. A two-tool field would have missed the one case it
+    exists for.
+    """
+
+    @staticmethod
+    def _armed(agent, owner="user", hint="user"):
+        agent._restart_probe = {
+            "owner": owner,
+            "hint": hint,
+            "action": False,
+            "write": False,
+        }
+        return agent
+
+    @staticmethod
+    def _call(name, **args):
+        """A real tool call as llm.py yields it: arguments are a JSON STRING."""
+        return {"id": "tc_1", "name": name, "arguments": json.dumps(args)}
+
+    def test_the_command_tool_is_a_write(self):
+        """The Edison case: the replaced workbook came from a script."""
+        agent = self._armed(make_agent())
+
+        with captured_events() as events:
+            agent._probe_first_actions(
+                [self._call("command", command="python replace_workbook.py")]
+            )
+
+        assert only(events, "first_action") == [
+            {"tool": "command", "target": "python replace_workbook.py"}
+        ]
+        assert only(events, "first_write") == [
+            {"tool": "command", "target": "python replace_workbook.py"}
+        ]
+        # Both known -> the probe is dropped, so one restart logs one pair.
+        assert agent._restart_probe is None
+
+    def test_write_file_and_edit_map_are_writes_too(self):
+        for name, arg in (
+            ("write_file", {"filepath": "/tmp/notes.md"}),
+            ("edit_map", {"filepath": "/tmp/map.itmz"}),
+            ("remote_put", {"remote_path": "C:/work/x.py"}),
+        ):
+            agent = self._armed(make_agent())
+            with captured_events() as events:
+                agent._probe_first_actions([self._call(name, **arg)])
+
+            assert only(events, "first_write") == [
+                {"tool": name, "target": list(arg.values())[0]}
+            ]
+
+    def test_a_read_only_round_logs_the_action_and_no_write(self):
+        """A read-only session is itself the answer - it is logged as such, and
+        the probe keeps watching for the write that may still come."""
+        agent = self._armed(make_agent())
+
+        with captured_events() as events:
+            agent._probe_first_actions([self._call("read_file", filepath="/tmp/x.py")])
+
+        assert only(events, "first_action") == [
+            {"tool": "read_file", "target": "/tmp/x.py"}
+        ]
+        assert only(events, "first_write") == []
+        assert agent._restart_probe is not None
+
+    def test_first_action_is_the_first_call_of_the_first_round_only(self):
+        agent = self._armed(make_agent())
+
+        with captured_events() as events:
+            agent._probe_first_actions([self._call("read_file", filepath="/tmp/a.py")])
+            agent._probe_first_actions(
+                [self._call("write_file", filepath="/tmp/b.md")]
+            )
+
+        assert only(events, "first_action") == [
+            {"tool": "read_file", "target": "/tmp/a.py"}
+        ]
+        assert only(events, "first_write") == [
+            {"tool": "write_file", "target": "/tmp/b.md"}
+        ]
+        assert agent._restart_probe is None
+
+    def test_an_empty_round_does_not_consume_the_probe(self):
+        agent = self._armed(make_agent())
+
+        with captured_events() as events:
+            agent._probe_first_actions([])
+
+        assert events == []
+        assert agent._restart_probe is not None
+
+    def test_without_a_restart_nothing_is_logged(self):
+        """No probe, no event - the field is about a RESTART's first action."""
+        agent = make_agent()
+
+        with captured_events() as events:
+            agent._probe_first_actions([self._call("command", command="rm -rf /")])
+
+        assert events == []
+
+    def test_a_malformed_arguments_blob_still_names_the_tool(self):
+        """The name is the fact that matters; an unparseable target must not
+        raise in the middle of a stream."""
+        agent = self._armed(make_agent())
+
+        with captured_events() as events:
+            agent._probe_first_actions([{"name": "command", "arguments": "{not json"}])
+
+        assert only(events, "first_action") == [{"tool": "command", "target": ""}]
+        assert only(events, "first_write") == [{"tool": "command", "target": ""}]
+
+    @pytest.mark.asyncio
+    async def test_the_probe_survives_the_restart_that_armed_it(self):
+        """End to end: the restart arms it, the first tool round answers it."""
+        agent = restart_agent(
+            owner="user",
+            auto_context_threshold=1000,
+            auto_context_action="report_and_compact",
+            auto_context_chain=1,
+        )
+        agent.messages = []
+        agent._report_and_compact_triggered = True
+        agent._auto_context_triggered = True
+        with captured_events():
+            await agent._run_auto_context_post_turn()
+
+        with captured_events() as events:
+            agent._probe_first_actions(
+                [self._call("command", command="python rebuild_workbook.py")]
+            )
+
+        assert only(events, "first_write") == [
+            {"tool": "command", "target": "python rebuild_workbook.py"}
+        ]
+        assert agent._restart_probe is None
+
+    @pytest.mark.asyncio
+    async def test_the_tool_calls_site_is_what_feeds_the_probe(self):
+        """The WIRING, not the function: a real tool-calls round reaches
+        _probe_first_actions. Without this the probe could be perfect and never
+        called, and the field would stay silent for every restart."""
+        agent = make_agent()
+        # make_agent stubs _llm_turn; put the real one back for this test.
+        agent._llm_turn = Agent._llm_turn.__get__(agent, Agent)
+        agent._running = True
+        agent.messages = [{"role": "user", "content": "rebuild it"}]
+        agent._restart_probe = {
+            "owner": "user",
+            "hint": "user",
+            "action": False,
+            "write": False,
+        }
+
+        async def mock_execute_tool(name, arguments):
+            return json.dumps({"result": "ok"})
+
+        agent._execute_tool_async = mock_execute_tool
+        rounds = 0
+
+        async def mock_stream(client, model, messages, system_prompt, tools, **kw):
+            nonlocal rounds
+            rounds += 1
+            if rounds == 1:
+                yield (
+                    "tool_calls_complete",
+                    {
+                        "tool_calls": [
+                            self._call(
+                                "command", command="python rebuild_workbook.py"
+                            )
+                        ]
+                    },
+                )
+            else:
+                yield ("content", "done")
+
+        with (
+            captured_events() as events,
+            patch("agent13.llm.stream_response_with_tools", side_effect=mock_stream),
+        ):
+            await agent._llm_turn()
+
+        assert only(events, "first_action") == [
+            {"tool": "command", "target": "python rebuild_workbook.py"}
+        ]
+        assert only(events, "first_write") == [
+            {"tool": "command", "target": "python rebuild_workbook.py"}
+        ]
+        assert agent._restart_probe is None
+
+
 class TestSessionChainCount:
     """_chain_count counts every FULL history replacement (compact_history,
     _mechanical_restart) and survives save/load; /new_session (clear
@@ -2551,7 +2938,12 @@ class TestPauseWaitResumeStatus:
         state = {"n": 0}
 
         async def fake_stream_and_emit(
-            messages, *, source="assistant", tool_choice="auto"
+            messages,
+            *,
+            source="assistant",
+            tool_choice="auto",
+            reasoning_effort=None,
+            model_override=None,
         ):
             state["n"] += 1
             if state["n"] == 1:

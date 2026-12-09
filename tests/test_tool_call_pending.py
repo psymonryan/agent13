@@ -264,7 +264,12 @@ class TestToolCallPendingEmission:
         state = {"n": 0}
 
         async def fake_stream_and_emit(
-            messages, *, source="assistant", tool_choice="auto"
+            messages,
+            *,
+            source="assistant",
+            tool_choice="auto",
+            reasoning_effort=None,
+            model_override=None,
         ):
             state["n"] += 1
             if state["n"] == 1:

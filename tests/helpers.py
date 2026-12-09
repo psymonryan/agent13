@@ -4,6 +4,8 @@ Uses pexpect.spawn on Unix (full terminal emulation) and
 pexpect.popen_spawn.PopenSpawn on Windows (pipe-based, no pty).
 """
 
+import os
+
 # The FIRST spawn of a pytest session pays the box's cold-start cost, and on a
 # CI checkout that cost is large: ci_remote.sh wipes the remote tree (including
 # the venv) and ships a tarball with __pycache__/*.pyc excluded, then `uv sync`
@@ -79,3 +81,17 @@ def spawn_process(command, args=None, env=None, encoding="utf-8", timeout=30,
         )
     proc.timeout = timeout
     return proc
+
+
+def path_matches(expected, text) -> bool:
+    """True when *text* carries *expected* as a path, ignoring CASE.
+
+    Windows paths are case-INSENSITIVE but Python strings are not. pytest's
+    ``tmp_path`` is built from ``getpass.getuser()``, which on the CI box is
+    lowercase (``...\\pytest-of-admin\\...``) while the product resolves paths to
+    their ON-DISK case (``...\\pytest-of-Admin\\...``) - the same directory, two
+    spellings, so an exact ``in`` test fails for a reason that has nothing to do
+    with the code under test. ``os.path.normcase`` lowercases and normalises
+    separators on Windows, and is a no-op on POSIX.
+    """
+    return os.path.normcase(str(expected)) in os.path.normcase(str(text))

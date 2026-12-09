@@ -203,6 +203,7 @@ class StatusData:
     devel_pinned: Optional[bool] = None  # pinned devel state, None = no pin
     skills_mode: bool = False
     remove_reasoning: bool = False
+    tool_calls_in_reasoning: str = "notify"
     auto_context_threshold: int = 0
     auto_context_action: str = ""
     auto_context_chain: int = 0
@@ -264,6 +265,7 @@ class StatusSource:
     devel_pinned: Optional[bool] = None
     skills_mode: bool = False
     remove_reasoning: bool = False
+    tool_calls_in_reasoning: str = "notify"
     auto_context_threshold: int = 0
     auto_context_action: str = ""
     auto_context_chain: int = 0
@@ -296,7 +298,9 @@ class StatusSource:
         if model is None:
             model = getattr(agent, "model", "") or ""
         if session_start_time is None:
-            session_start_time = getattr(agent, "session_start_time", 0.0) or time.time()
+            session_start_time = (
+                getattr(agent, "session_start_time", 0.0) or time.time()
+            )
         if prompt_manager is None:
             prompt_manager = getattr(agent, "prompt_manager", None)
         if tracker is None:
@@ -354,7 +358,9 @@ class StatusSource:
             total_processing_time=total_processing,
             provider=provider,
             model=model,
-            active_prompt=prompt_manager.active_prompt if prompt_manager is not None else "",
+            active_prompt=prompt_manager.active_prompt
+            if prompt_manager is not None
+            else "",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             queue_count=agent.queue.pending_count,
@@ -370,6 +376,9 @@ class StatusSource:
             devel_pinned=devel_pinned,
             skills_mode=agent.skills_mode,
             remove_reasoning=agent.remove_reasoning,
+            # Guarded like nudges/auto_save_idle_seconds above: a partial agent
+            # (tests, an older snapshot) must not crash the status.
+            tool_calls_in_reasoning=getattr(agent, "tool_calls_in_reasoning", "notify"),
             auto_context_threshold=agent.auto_context_threshold,
             auto_context_action=agent.auto_context_action,
             auto_context_chain=agent.auto_context_chain,
@@ -423,6 +432,7 @@ def build_status(source: StatusSource) -> StatusData:
         devel_pinned=source.devel_pinned,
         skills_mode=source.skills_mode,
         remove_reasoning=source.remove_reasoning,
+        tool_calls_in_reasoning=source.tool_calls_in_reasoning,
         auto_context_threshold=source.auto_context_threshold,
         auto_context_action=source.auto_context_action,
         auto_context_chain=source.auto_context_chain,

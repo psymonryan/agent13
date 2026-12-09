@@ -68,6 +68,11 @@ SEED_ACK_INSTRUCTION = (
     'Reply with "Records for focus {name} loaded." and nothing else.'
 )
 
+# Cap on the b. line the restart log carries (``b_owner_state``). One b.
+# section can be several bullets; the log wants enough to say what the user's
+# action was, not the whole block.
+B_LINE_CAP = 400
+
 # ── topic index injection (config: [auto_context] truth_index, default off) ──
 #
 # The record is injected into message 0 of every new context, so the whole
@@ -501,6 +506,58 @@ class DurableRecords:
                 return entry
         return ""
 
+    def last_entry_with_b(self, path: str) -> str:
+        """The newest journal entry carrying a ``b.`` heading; "" when none.
+
+        A DIFFERENT walk from ``last_entry_with_handoff``, deliberately, and
+        the two must not be unified later. They answer different questions
+        with different carriers: *whose turn is it* (the b. heading, written by
+        every wrap-up) and *what must the user decide* (the handoff block,
+        written only when the turn produced assistant text).
+
+        Measured 2026-12-03 on edmac: 451 of 504 entries carry no handoff
+        block, and 401 of those DO carry a b. heading - so a block-based walk
+        would read the owner tag from an entry days older than the freshest
+        statement of the next action. On 5 of the 11 live journals the NEWEST
+        entry is exactly that shape (a b. heading and no block), and 3 of them
+        have no block anywhere in the file.
+        """
+        from agent13.truth_select import b_block
+
+        for entry in reversed(self.read_journal_entries(path)):
+            if b_block(entry):
+                return entry
+        return ""
+
+    def b_owner_state(self) -> tuple[str, str, str]:
+        """(owner, the b. block as one line, source entry heading) - ONE read.
+
+        The owner chooses which hint a restart injects. The line and the source
+        are logged beside it for two reasons: the line is what the user's
+        action actually says, so a later write can be compared against it, and
+        the walk above can step back over entries with no b. heading at all -
+        so "which entry said so" has to be a fact, not an assumption.
+
+        The line is the whole BLOCK, not just its heading line - the tag is
+        read from the heading, but the ACTION often sits on the bullet below
+        it. On the Edison entry (the case this field exists for) the heading is
+        the generic "NEXT SESSION, FIRST ACTION (USER)" and the action is the
+        bullet; a heading-only value would log nothing a retro could compare a
+        first write against. Collapsed to one line and capped, so one b.
+        section cannot flood the log.
+        """
+        from agent13.truth_select import b_block, b_block_owner
+
+        entry = self.last_entry_with_b(self.journal_path)
+        if not entry:
+            return "agent", "", ""
+        block = b_block(entry)
+        line = " ".join(block.split())
+        if len(line) > B_LINE_CAP:
+            line = line[:B_LINE_CAP] + "\u2026"
+        heading = entry.split("\n", 1)[0].strip()
+        return b_block_owner(entry), line, heading
+
     def for_user_state(self) -> tuple[list[str], str]:
         """(items, source heading) from the newest entry that HAS a block.
 
@@ -542,6 +599,46 @@ class DurableRecords:
                 continue
         return newest
 
+    def for_user_record_moved(self) -> bool:
+        """True when the truth file was written after the last journal append.
+
+        The carried for_user items are a snapshot taken when the entry was
+        appended. If the record moved after that, they can already be false -
+        measured 2026-12-01: the block said "implemented and manually verified
+        but UNCOMMITTED and untested", and the same session then wrote the
+        tests, ran both suites and committed cc08dce, 65 minutes after the
+        entry, with no second entry. ~16 h later the next session restarted
+        onto that claim.
+
+        File-to-file on purpose: the entry's HEADING is the time the wrap-up
+        STARTED, not the time the entry was appended, so a heading comparison
+        fires on every clean wrap-up (measured: 4 of 4, the heading earlier
+        than the last truth edit in every case).
+
+        The clean-wrap-up case cannot produce a false positive, and that is
+        structural rather than a matter of the model obeying its prompt:
+        ``capture_handoff`` appends the block AFTER the wrap-up turn ends and
+        is the journal file's only writer, so a finished wrap-up always leaves
+        the journal newer - whatever order the model edited the two files in.
+
+        The safe branch is False: an unknown state must leave the seed exactly
+        as it is today.
+        """
+        # `not path` FIRST, and not only the exception guard: Path("") is
+        # Path(".") and does NOT raise - it would stat the CWD and compare a
+        # directory's mtime against the journal's, reporting a move that never
+        # happened. capture_paths sets the two paths independently (from the
+        # model's own file writes), so "journal known, truth unset" is
+        # reachable. Same convention as records_mtime()'s `if not path`.
+        if not self.truth_path or not self.journal_path:
+            return False
+        try:
+            truth = Path(self.truth_path).stat().st_mtime
+            journal = Path(self.journal_path).stat().st_mtime
+        except (OSError, TypeError):
+            return False
+        return truth > journal
+
     # ── seeding ───────────────────────────────────────────────────────────
 
     def _indexed_truth(
@@ -549,6 +646,7 @@ class DurableRecords:
         truth: str,
         journal_entry: str,
         for_user: tuple[int, str] = (0, ""),
+        for_user_record_moved: bool = False,
     ) -> str:
         """Preamble + topic list + the loaded topics + ticket section.
 
@@ -606,6 +704,7 @@ class DurableRecords:
             over_budget=over_budget,
             for_user=for_user[0],
             for_user_source=for_user[1],
+            for_user_record_moved=for_user_record_moved,
         )
         return preamble + "\n".join(body)
 
@@ -620,6 +719,7 @@ class DurableRecords:
         over_budget: list[str] | None = None,
         for_user: int = 0,
         for_user_source: str = "",
+        for_user_record_moved: bool = False,
     ) -> None:
         """One tps_truth_seed event per seed - the only way to tune the numbers.
 
@@ -639,6 +739,12 @@ class DurableRecords:
         ``for_user_source`` names the entry the carried list came from: the
         list can be hours old, and an invisible assumption is what the
         walk-back exists to stop.
+
+        ``for_user_record_moved`` says the truth was written AFTER that entry,
+        so its items can already be false. Logged true OR false, so a silent
+        detector is distinguishable from a quiet record. Only present when the
+        index is on (this event does not fire otherwise) - the goal ask's event
+        carries the same field with the index on or off.
         """
         from agent13.debug_log import is_debug_enabled, log_tps_event
         from agent13.truth_select import DEFAULT_BUDGET, DEFAULT_THRESHOLD
@@ -654,6 +760,7 @@ class DurableRecords:
                 "over_budget": over_budget or [],
                 "for_user_carried": for_user,
                 "for_user_source": for_user_source,
+                "for_user_record_moved": for_user_record_moved,
                 "topics": [
                     {"heading": s.heading, "score": s.score, "chars": len(s.text)}
                     for s in selected
@@ -739,7 +846,11 @@ class DurableRecords:
         # ONE call for both the printed list and the logged count: the seed
         # must not print items from one entry and log a count from another.
         pending_items, pending_source = self.for_user_state()
-        pending = render_for_user(pending_items)
+        # Computed HERE, beside the one for_user_state() call, so the printed
+        # list, the logged count and the flag all describe one read of one
+        # entry - and so the line and the log field can never disagree.
+        record_moved = self.for_user_record_moved()
+        pending = render_for_user(pending_items, record_moved)
         if pending:
             parts.append(pending)
         if truth:
@@ -748,6 +859,7 @@ class DurableRecords:
                     truth,
                     journal_entry,
                     for_user=(len(pending_items), pending_source),
+                    for_user_record_moved=record_moved,
                 )
             parts.append(f"Current truth ({self.truth_path}):\n\n{truth}")
         if journal_entry:

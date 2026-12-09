@@ -1,4 +1,4 @@
-"""Widget folding: the /reasoning and /toolview display settings.
+"""Widget folding: the /thinking and /toolview display settings.
 
 Covers the three pieces that carry the feature's rules, none of which has an
 obvious home in an existing file:
@@ -127,24 +127,28 @@ class TestUiConfigParsing:
     def test_shipped_default_config_mirrors_the_keys(self):
         """default_config.toml is the fresh-install seed.
 
-        A [ui] key added to Config without it gives new installs the built-in
+        A key added to Config without it gives new installs the built-in
         default with no way to see the setting - the drift this pins.
         """
         from agent13.config import DEFAULT_CONFIG_FILE
 
         shipped = tomllib.loads(DEFAULT_CONFIG_FILE.read_text(encoding="utf-8"))
-        ui = shipped.get("ui", {})
         defaults = Config()
-        for key in ("reasoning_collapsed", "toolview_collapsed"):
-            assert key in ui, f"default_config.toml [ui] is missing '{key}'"
-            assert ui[key] == getattr(defaults, key), (
-                f"default_config.toml [ui] '{key}' = {ui[key]!r} disagrees with "
-                f"Config().{key} = {getattr(defaults, key)!r}"
+        for section, key in (
+            ("ui", "reasoning_collapsed"),
+            ("ui", "toolview_collapsed"),
+            ("context", "remove_reasoning"),
+        ):
+            block = shipped.get(section, {})
+            assert key in block, f"default_config.toml [{section}] is missing '{key}'"
+            assert block[key] == getattr(defaults, key), (
+                f"default_config.toml [{section}] '{key}' = {block[key]!r} "
+                f"disagrees with Config().{key} = {getattr(defaults, key)!r}"
             )
 
 
 # =============================================================================
-# execute_collapse - the shared /reasoning and /toolview implementation
+# execute_collapse - the shared /thinking and /toolview implementation
 # =============================================================================
 
 

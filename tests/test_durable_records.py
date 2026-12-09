@@ -9,12 +9,14 @@ decidable this way (the tests/test_context_gauge.py precedent).
 import json
 import os
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from agent13.config_paths import get_records_dir
 from agent13.durable_records import (
+    B_LINE_CAP,
     DurableRecords,
     entry_heading_time,
     heading_age_seconds,
@@ -859,6 +861,347 @@ class TestForUserWalkBack:
             "## 2026-01-01 10:00 - one\n\n### Parked\n- x\n", encoding="utf-8"
         )
         assert len(DurableRecords().read_journal_entries(str(path))) == 1
+
+
+# ── the b.-heading walk-back (whose turn is it) ───────────────────────────────
+#
+# A DIFFERENT walk from the handoff-block one, and deliberately so. Measured
+# 2026-12-03 on edmac: 451 of 504 entries carry no handoff block, and 401 of
+# those DO carry a b. heading. On 5 of the 11 live journals the NEWEST entry is
+# exactly that shape (a b. heading, no block) and 3 of them have no block
+# anywhere - so a block-based walk would read "whose turn is it" from an entry
+# days older than the freshest statement of the next action, or find nothing.
+#
+# The two questions have different carriers: WHOSE TURN (the b. heading, which
+# every wrap-up writes) and WHAT MUST THE USER DECIDE (the handoff block,
+# written only when the turn produced assistant text). Do not unify them.
+
+
+def _records_with_journal(tmp_path, text):
+    """A DurableRecords whose journal is a REAL file with this text.
+
+    Named apart from `_journal_records` (which stubs the reader) on purpose:
+    the b.-walk tests need real file bytes, and two same-named helpers in one
+    module silently shadow each other - that cost 11 failures once.
+    """
+    path = tmp_path / "search_journal.md"
+    path.write_text(text, encoding="utf-8")
+    records = DurableRecords()
+    records.journal_path = str(path)
+    return records
+
+
+class TestBOwnerWalkBack:
+    """The fixtures are in APPEND ORDER (oldest first, newest LAST).
+
+    That is the only order a real journal has - entries are appended - and
+    getting it backwards makes the walk read the wrong entry while still
+    returning a plausible answer.
+    """
+
+    def test_the_tag_comes_from_the_newest_entry_with_a_b_heading(self, tmp_path):
+        """The live shape: the newest entry has a b. and NO block.
+
+        Both walks are asserted here on purpose. If a later change unifies
+        them, this test fails on the first assertion (the tag would come from
+        the older entry, or from nothing at all).
+        """
+        records = _records_with_journal(
+            tmp_path,
+            "## 2026-12-03 17:00 - earlier work\n\n"
+            "**b. NEXT SESSION, FIRST ACTION** - fix the panel.\n\n"
+            "**c. STATE AT HANDOFF** - nothing running.\n\n"
+            '```json\n{"load": [], "for_user": ["the Explorer blocker"]}\n```\n\n'
+            "## 2026-12-03 19:17 - the install test\n\n"
+            "**b. NEXT SESSION, FIRST ACTION (USER)** - Simon install-tests the "
+            "zip on the rolled-back image.\n\n"
+            "**c. STATE AT HANDOFF** - the share is blocked.\n",
+        )
+
+        owner, line, source = records.b_owner_state()
+        assert owner == "user"
+        assert "(USER)" in line
+        assert source.startswith("## 2026-12-03 19:17")
+
+        # The OTHER walk is untouched: the items come from the only entry that
+        # has a block, which is the OLDER one.
+        items, for_user_source = records.for_user_state()
+        assert items == ["the Explorer blocker"]
+        assert for_user_source.startswith("## 2026-12-03 17:00")
+
+    def test_the_walk_steps_over_an_entry_with_no_b_heading(self, tmp_path):
+        records = _records_with_journal(
+            tmp_path,
+            "## 2026-12-03 19:17 - the wrap-up\n\n"
+            "**b. NEXT SESSION, FIRST ACTION (USER)** - Simon runs the test.\n\n"
+            "**c. X**\n- y\n\n"
+            "## 2026-12-03 20:00 - a manual mid-turn note\n\n"
+            "no b. heading in this one at all\n",
+        )
+        owner, _line, source = records.b_owner_state()
+        assert owner == "user"
+        assert source.startswith("## 2026-12-03 19:17")
+
+    def test_an_untagged_newest_b_stops_the_walk(self, tmp_path):
+        """The walk stops at the first b. heading - it does not hunt for a tag."""
+        records = _records_with_journal(
+            tmp_path,
+            "## 2026-12-03 19:17 - earlier\n\n"
+            "**b. NEXT SESSION, FIRST ACTION (USER)** - Simon runs the test.\n\n"
+            "**c. X**\n- y\n\n"
+            "## 2026-12-03 20:00 - later\n\n"
+            "**b. NEXT SESSION, FIRST ACTION** - fix the panel.\n\n"
+            "**c. X**\n- y\n",
+        )
+        owner, line, source = records.b_owner_state()
+        assert owner == "agent"
+        assert "(USER)" not in line
+        assert source.startswith("## 2026-12-03 20:00")
+
+    def test_no_b_anywhere_is_agent_with_nothing_to_log(self, tmp_path):
+        records = _records_with_journal(tmp_path, "## 2026-12-03 19:17 - x\n\nprose\n")
+        assert records.b_owner_state() == ("agent", "", "")
+
+    def test_an_unset_journal_path_is_agent(self):
+        """No focus, no journal - the default, not an exception."""
+        assert DurableRecords().b_owner_state() == ("agent", "", "")
+
+    def test_the_logged_line_is_the_whole_block_on_one_line(self, tmp_path):
+        """The tag is read from the HEADING, but the action is often the
+        bullet BELOW it - the Edison entry is exactly that shape, so a
+        heading-only line would log nothing a retro could compare a first
+        write against."""
+        records = _records_with_journal(
+            tmp_path,
+            "## 2026-12-03 19:17 - x\n\n"
+            "**b. NEXT SESSION, FIRST ACTION (USER)**\n"
+            "- Simon install-tests the zip.\n"
+            "- Second bullet.\n\n"
+            "**c. STATE AT HANDOFF**\n- y\n",
+        )
+
+        owner, line, _source = records.b_owner_state()
+
+        assert owner == "user"
+        # `b_block` starts at the "b. NEXT SESSION" substring, so the heading's
+        # opening `**` is not part of the block (the closing one is).
+        assert line == (
+            "b. NEXT SESSION, FIRST ACTION (USER)** - Simon install-tests "
+            "the zip. - Second bullet."
+        )
+
+    def test_an_oversized_b_block_is_capped(self, tmp_path):
+        """One b. section must not flood the log."""
+        records = _records_with_journal(
+            tmp_path,
+            "## 2026-12-03 19:17 - x\n\n"
+            "**b. NEXT SESSION, FIRST ACTION (AGENT)**\n"
+            "- " + "x" * 900 + "\n\n"
+            "**c. STATE AT HANDOFF**\n- y\n",
+        )
+
+        line = records.b_owner_state()[1]
+
+        assert len(line) == B_LINE_CAP + 1
+        assert line.endswith("\u2026")
+
+
+# ── for_user staleness: the record moved after the entry ──────────────────────
+#
+# The carried items are a snapshot taken when the entry was appended, and
+# nothing used to say so. Measured 2026-12-01: the 17:17 block said the retry
+# change was "UNCOMMITTED and untested"; the same session then wrote the tests,
+# ran both suites and committed cc08dce at 18:22 - and the truth was edited
+# again at 18:19, with no second entry. ~16 h later the next session restarted
+# onto the stale claim.
+#
+# The mtimes below are the REAL ones, read off disk (2026-12-02), so these are
+# recordings rather than predictions.
+
+# The replay: truth edited at 18:19:30, journal last appended 17:18:11.
+REPLAY_TRUTH_M = datetime(2026, 12, 1, 18, 19, 30).timestamp()
+REPLAY_JOURNAL_M = datetime(2026, 12, 1, 17, 18, 11).timestamp()
+# The clean wrap-up that same evening: the truth was written at 17:16:19 and
+# the entry appended at 17:17:42 - the mandated order, so the journal is newer.
+CLEAN_TRUTH_M = datetime(2026, 12, 1, 17, 16, 19).timestamp()
+CLEAN_JOURNAL_M = datetime(2026, 12, 1, 17, 17, 42).timestamp()
+
+RETRY_ITEM = (
+    "the retry change is implemented and manually verified but UNCOMMITTED "
+    "and untested by the suite"
+)
+
+
+def _seedable_records(truth_m: float, journal_m: float, items=None, heading=None):
+    """Real record files with the two mtimes set explicitly.
+
+    ``os.utime`` rather than a mock: the predicate stats the files, so the
+    fixtures have to BE files. Returns (records, truth_path, journal_path).
+    """
+    records_dir = get_records_dir()
+    records_dir.mkdir(parents=True, exist_ok=True)
+    truth = records_dir / "demo_current_truth.md"
+    journal = records_dir / "demo_journal.md"
+
+    truth.write_text(
+        "# demo - current truth (updated 2026-12-01)\n\n"
+        "## 6. Open tickets\n\n"
+        "- The retry change - DONE, committed cc08dce\n",
+        encoding="utf-8",
+    )
+    block = json.dumps({"load": [], "for_user": items or []})
+    journal.write_text(
+        f"## {heading or '2026-12-01 17:09'} - backend retry+park built\n\n"
+        "**b. NEXT SESSION, FIRST ACTION** - write the fixtures.\n\n"
+        f"```json\n{block}\n```\n",
+        encoding="utf-8",
+    )
+    os.utime(truth, (truth_m, truth_m))
+    os.utime(journal, (journal_m, journal_m))
+
+    records = DurableRecords()
+    records.set_focus_name("demo")
+    return records, truth, journal
+
+
+class TestForUserRecordMoved:
+    """The predicate: did the truth move after the last journal append?"""
+
+    def test_the_12_01_replay_is_a_move(self):
+        """The real mtimes: truth 18:19:30, journal 17:18:11."""
+        records, _, _ = _seedable_records(REPLAY_TRUTH_M, REPLAY_JOURNAL_M)
+        assert records.for_user_record_moved() is True
+
+    def test_a_clean_wrap_up_is_not_a_move(self):
+        """The real 12-01 ordering: truth 17:16:19, journal 17:17:42.
+
+        This is the case the flag must stay silent on, and it holds for a
+        structural reason: capture_handoff appends the block AFTER the wrap-up
+        turn ends, so the journal is newer whatever order the model wrote the
+        two files in.
+        """
+        records, _, _ = _seedable_records(CLEAN_TRUTH_M, CLEAN_JOURNAL_M)
+        assert records.for_user_record_moved() is False
+
+    def test_the_same_second_is_not_a_move(self):
+        """The boundary falls the conservative way - no epsilon window."""
+        records, _, _ = _seedable_records(CLEAN_TRUTH_M, CLEAN_TRUTH_M)
+        assert records.for_user_record_moved() is False
+
+    def test_a_missing_truth_file_is_not_a_move(self):
+        records, truth, _ = _seedable_records(REPLAY_TRUTH_M, REPLAY_JOURNAL_M)
+        truth.unlink()
+        assert records.for_user_record_moved() is False
+
+    def test_a_missing_journal_file_is_not_a_move(self):
+        records, _, journal = _seedable_records(REPLAY_TRUTH_M, REPLAY_JOURNAL_M)
+        journal.unlink()
+        assert records.for_user_record_moved() is False
+
+    def test_an_unset_path_is_not_a_move(self):
+        """The guard the exception clause alone does NOT provide.
+
+        ``Path("")`` is ``Path(".")`` and does NOT raise - it stats the CWD, so
+        a truth path of "" compares a DIRECTORY's mtime against the journal's
+        and reports a move that never happened. capture_paths sets the two
+        paths independently (from the model's own file writes), so "journal
+        known, truth unset" is reachable.
+        """
+        records, _, journal = _seedable_records(
+            datetime(2020, 1, 1).timestamp(), datetime(2020, 1, 1).timestamp()
+        )
+        records.truth_path = ""
+        # The trap is LIVE in this fixture: the CWD (tmp_path) is newer than
+        # the journal, so without the explicit guard the stat would succeed and
+        # the predicate would answer True.
+        assert Path("").stat().st_mtime > journal.stat().st_mtime
+        assert records.for_user_record_moved() is False
+
+    def test_an_unset_journal_path_is_not_a_move(self):
+        # A future mtime, so the trap is live in this direction too: the truth
+        # must be newer than the CWD that Path("") would stat, or the test
+        # would pass for the wrong reason.
+        future = datetime.now().timestamp() + 3600
+        records, truth, _ = _seedable_records(future, future)
+        records.journal_path = ""
+        assert truth.stat().st_mtime > Path("").stat().st_mtime
+        assert records.for_user_record_moved() is False
+
+
+class TestTheMovedLineInTheSeed:
+    """The line the next session reads, end to end through the real files."""
+
+    def _seed(self, records):
+        messages = []
+        assert records.seed(messages) is True
+        return messages[0]["content"]
+
+    def test_the_12_01_replay_carries_the_line(self):
+        records, _, _ = _seedable_records(
+            REPLAY_TRUTH_M, REPLAY_JOURNAL_M, items=[RETRY_ITEM]
+        )
+        content = self._seed(records)
+        assert "FOR THE USER (unresolved):" in content
+        assert RETRY_ITEM in content
+        assert "the record changed after this entry was written" in content
+        assert "re-read section 6" in content
+
+    def test_the_line_is_the_LAST_line_of_the_block(self):
+        """It travels with the items; the index injection cannot separate them."""
+        records, _, _ = _seedable_records(
+            REPLAY_TRUTH_M, REPLAY_JOURNAL_M, items=[RETRY_ITEM]
+        )
+        content = self._seed(records)
+        assert content.index(RETRY_ITEM) < content.index("(the record changed")
+        assert content.index("(the record changed") < content.index(
+            "Last journal entry"
+        )
+
+    def test_a_clean_wrap_up_carries_no_line(self):
+        records, _, _ = _seedable_records(
+            CLEAN_TRUTH_M, CLEAN_JOURNAL_M, items=[RETRY_ITEM]
+        )
+        content = self._seed(records)
+        assert RETRY_ITEM in content, "the items are still carried"
+        assert "the record changed" not in content
+
+    def test_no_items_means_no_block_and_no_line(self):
+        """Nothing to distrust: the flag stays out of a seed that carries nothing."""
+        records, _, _ = _seedable_records(REPLAY_TRUTH_M, REPLAY_JOURNAL_M, items=[])
+        content = self._seed(records)
+        assert "FOR THE USER" not in content
+        assert "the record changed" not in content
+
+    def test_a_missing_truth_still_builds_the_seed_without_the_line(self):
+        records, truth, _ = _seedable_records(
+            REPLAY_TRUTH_M, REPLAY_JOURNAL_M, items=[RETRY_ITEM]
+        )
+        truth.unlink()
+        content = self._seed(records)
+        assert RETRY_ITEM in content
+        assert "the record changed" not in content
+
+    def test_the_entry_HEADING_is_irrelevant(self):
+        """The regression pin for the comparison the ticket proposed.
+
+        A heading comparison fires on every clean wrap-up, because the heading
+        is the time the wrap-up STARTED, not the time the entry was appended
+        (measured 4 of 4). Here the heading is 8 minutes OLDER than the truth's
+        mtime while the journal FILE is newer: the falsified comparison would
+        print, the file-to-file rule must not. Without this fixture a later
+        "fix" can reintroduce the heading comparison and pass every other test.
+        """
+        heading = "2026-12-01 17:09"
+        truth_m = datetime(2026, 12, 1, 17, 17, 0).timestamp()
+        journal_m = datetime(2026, 12, 1, 17, 18, 0).timestamp()
+        records, _, _ = _seedable_records(
+            truth_m, journal_m, items=[RETRY_ITEM], heading=heading
+        )
+        # The trap is live: truth_m > heading, so a heading comparison fires.
+        assert truth_m > entry_heading_time(f"## {heading} - x").timestamp()
+        content = self._seed(records)
+        assert RETRY_ITEM in content
+        assert "the record changed" not in content
 
 
 class TestHeadingAge:

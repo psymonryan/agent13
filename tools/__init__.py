@@ -572,6 +572,7 @@ def apply_tool_filter(
     name: str,
     enabled_tools: list[str] | None,
     disabled_tools: list[str] | None,
+    tool_pins: dict[str, str] | None = None,
 ) -> bool:
     """Apply the config-level enabled/disabled filter to a single tool name.
 
@@ -586,20 +587,40 @@ def apply_tool_filter(
     - Else if ``disabled_tools`` is non-empty, blacklist mode: names matching
       a pattern are excluded.
     - Otherwise (both empty/None), everything passes.
+    - A project PIN for this exact name then overrides the result, in BOTH
+      directions (``[tools]`` in ``pins.toml``). It is applied AFTER the
+      config rule and is deliberately NOT merged into the lists: a non-empty
+      ``enabled_tools`` means whitelist mode, so merging a pinned name into it
+      would flip the filter into whitelist mode and hide every tool the
+      whitelist does not name.
 
     Args:
         name: Tool name to check.
         enabled_tools: Whitelist patterns (empty/None = no whitelist).
         disabled_tools: Blacklist patterns (applied only if no whitelist).
+        tool_pins: ``{exact_name: "on"|"off"}`` for this project (None = none).
 
     Returns:
         True if the tool passes the filter, False if it should be excluded.
     """
+    # Imported here, not at module level: ``agent13`` imports this package on
+    # its way up (agent13.core needs ToolResult), so a top-level import of
+    # agent13.pins from here breaks a plain ``import tools``.
+    from agent13.pins import PIN_OFF, PIN_ON
+
     if enabled_tools:
-        return name_matches(name, enabled_tools)
-    if disabled_tools:
-        return not name_matches(name, disabled_tools)
-    return True
+        allowed = name_matches(name, enabled_tools)
+    elif disabled_tools:
+        allowed = not name_matches(name, disabled_tools)
+    else:
+        allowed = True
+
+    pin = (tool_pins or {}).get(name)
+    if pin == PIN_ON:
+        return True
+    if pin == PIN_OFF:
+        return False
+    return allowed
 
 
 def get_filtered_tools(
@@ -607,6 +628,7 @@ def get_filtered_tools(
     skills: bool = False,
     enabled_tools: list[str] | None = None,
     disabled_tools: list[str] | None = None,
+    tool_pins: dict[str, str] | None = None,
 ) -> list[dict]:
     """Get tool schemas filtered by devel/skills mode and config-level allow/deny lists.
 
@@ -614,13 +636,15 @@ def get_filtered_tools(
     1. Group filter: tools in the "devel" group are hidden unless devel=True
     2. Group filter: tools in the "skills" group are hidden unless skills=True
     3. Config filter: if enabled_tools is non-empty, only matching tools pass
-       (whitelist); otherwise disabled_tools acts as a blacklist.
+       (whitelist); otherwise disabled_tools acts as a blacklist. A project
+       pin for an exact name overrides this step in both directions.
 
     Args:
         devel: If True, include tools in the "devel" group (default: False)
         skills: If True, include tools in the "skills" group (default: False)
         enabled_tools: Whitelist patterns (empty/None = all pass)
         disabled_tools: Blacklist patterns (applied only if enabled_tools empty)
+        tool_pins: ``{exact_name: "on"|"off"}`` for this project (None = none)
 
     Returns:
         Filtered list of tool schemas
@@ -641,8 +665,8 @@ def get_filtered_tools(
         if not skills and "skills" in tool_groups:
             continue
 
-        # 3. Config-level enabled/disabled filter
-        if not apply_tool_filter(tool_name, enabled_tools, disabled_tools):
+        # 3. Config-level enabled/disabled filter (with this project's pins)
+        if not apply_tool_filter(tool_name, enabled_tools, disabled_tools, tool_pins):
             continue
 
         result.append(schema)

@@ -34,6 +34,8 @@ from agent13 import (
 )
 from ui.display import RichDisplay
 from agent13.timing import TokenTimingTracker
+from agent13.core import DEFAULT_QUICK_VALUE
+from agent13.pins import get_tool_pins
 from agent13.durable_records import startup_focus
 from agent13.file_injection import expand_file_mentions
 from agent13.bell import BellManager
@@ -60,7 +62,7 @@ _REPL_LOCAL_COMMANDS = frozenset(
         "multi",
         "pause",
         "pretty",
-        "reasoning",
+        "thinking",
         "resume",
         "stop",
         "toolview",
@@ -247,6 +249,7 @@ async def run_repl(
     system_prompt: Optional[str] = None,
     journal_mode: bool = False,
     remove_reasoning: bool = False,
+    tool_calls_in_reasoning: str = "notify",
     devel_mode: bool = False,
     skills_mode: bool = False,
     skill_manager=None,
@@ -380,9 +383,11 @@ async def run_repl(
             skills=skills_mode,
             enabled_tools=config.enabled_tools or None,
             disabled_tools=config.disabled_tools or None,
+            tool_pins=get_tool_pins(),
         ),
         execute_tool=execute_tool,
         remove_reasoning=remove_reasoning,
+        tool_calls_in_reasoning=tool_calls_in_reasoning,
         devel_mode=devel_mode,
         skills_mode=skills_mode,
         journal_mode=journal_mode,
@@ -471,6 +476,7 @@ async def run_repl(
     # Note: agent.is_idle, agent.status, agent.pause_state are the
     # single source of truth — same as TUI. No duplicate flags.
     shutting_down = False  # Guards event handlers during cleanup
+    _rsn_none_warned = False  # One-shot: back-end ignored reasoning_effort=none
     enter_streaming = False  # Set by /resume to switch to streaming mode
     in_multi_mode = False
     multi_buffer: list[str] = []
@@ -561,8 +567,20 @@ async def run_repl(
 
     @agent.on_event
     async def on_reasoning(event):
+        nonlocal _rsn_none_warned
         if event.event != AgentEvent.ASSISTANT_REASONING or shutting_down:
             return
+        # Verification guard: reasoning content arriving on a stream that
+        # sent reasoning_effort="none" means the back-end ignored the
+        # parameter. Print once (print, not output_ctrl.write - the
+        # controller buffers at the prompt and the hint would never show).
+        if agent.reasoning_effort_sent == "none" and not _rsn_none_warned:
+            _rsn_none_warned = True
+            print(
+                "  [!] Model reasoned despite reasoning_effort=none -"
+                " templates differ (some clamp to a floor, GLM remaps it);"
+                " see /reasoning quick"
+            )
         display.add_reasoning(event.text or "")
 
     @agent.on_event
@@ -1009,6 +1027,7 @@ async def run_repl(
                         )
 
                 elif cmd == "/pretty":
+
                     def _set_pretty(value: bool) -> None:
                         display.pretty = value
 
@@ -1016,8 +1035,10 @@ async def run_repl(
                     for line in result.message.splitlines():
                         print(f"  {line}")
 
-                elif cmd in ("/reasoning", "/toolview"):
-                    kind = cmd[1:]
+                elif cmd in ("/thinking", "/toolview"):
+                    # kind "reasoning" is the internal/pins key; the command
+                    # for the thinking-widget fold is /thinking
+                    kind = "reasoning" if cmd == "/thinking" else "toolview"
                     current = (
                         agent.reasoning_collapsed
                         if kind == "reasoning"
@@ -1088,9 +1109,7 @@ async def run_repl(
                     cmd_name = cmd[1:]
                     cmd_args = user_input.split(maxsplit=1)
                     cmd_args = cmd_args[1] if len(cmd_args) > 1 else ""
-                    skill_result = execute_skill_invocation(
-                        agent, cmd_name, cmd_args
-                    )
+                    skill_result = execute_skill_invocation(agent, cmd_name, cmd_args)
                     if skill_result is not None:
                         print(f"  {skill_result.message}")
                         agent_message = skill_result.data.get("agent_message")
@@ -1118,14 +1137,28 @@ async def run_repl(
                 interrupt = True
                 priority = True
                 message_text = user_input[2:].strip()
+                reasoning_once = None
             elif user_input.startswith("!"):
                 interrupt = False
                 priority = True
                 message_text = user_input[1:].strip()
+                reasoning_once = None
+            elif user_input.startswith("?") and user_input[1:].strip():
+                # One-shot quick value for THIS message only ("?What did you
+                # mean by X"). A bare "?" is literal text. The quick dial
+                # (default :nothink) is set via /reasoning quick; "off" sends no
+                # parameter (resolved to None in _resolve_reasoning_effort).
+                interrupt = False
+                priority = False
+                message_text = user_input[1:].strip()
+                reasoning_once = getattr(
+                    agent, "reasoning_quick_level", DEFAULT_QUICK_VALUE
+                )
             else:
                 interrupt = False
                 priority = False
                 message_text = user_input
+                reasoning_once = None
 
             if not message_text:
                 # A bare "!"/"!!" promotes the most recently queued item.
@@ -1146,12 +1179,14 @@ async def run_repl(
                 # Always send immediately — let the agent queue handle ordering
                 _processing_start_time = time.time()
                 await agent.add_message(
-                    message_text, priority=priority, interrupt=interrupt
+                    message_text,
+                    priority=priority,
+                    interrupt=interrupt,
+                    reasoning_once=reasoning_once,
                 )
                 if interrupt:
                     output_ctrl.write(
-                        "[steer] Sent \u2014 will take over"
-                        " at next natural boundary\n"
+                        "[steer] Sent \u2014 will take over at next natural boundary\n"
                     )
                 else:
                     output_ctrl.write("[priority] Sent \u2014 will process next\n")
@@ -1159,10 +1194,16 @@ async def run_repl(
                 # Agent is idle — send immediately
                 _processing_start_time = time.time()
                 output_ctrl.write("[processing]\n")
-                await agent.add_message(expand_file_mentions(message_text))
+                await agent.add_message(
+                    expand_file_mentions(message_text),
+                    reasoning_once=reasoning_once,
+                )
             else:
                 # Agent is busy — queue via agent (same as TUI)
-                await agent.add_message(expand_file_mentions(message_text))
+                await agent.add_message(
+                    expand_file_mentions(message_text),
+                    reasoning_once=reasoning_once,
+                )
                 output_ctrl.write(
                     "  (queued \u2014 will process after current response)\n"
                 )

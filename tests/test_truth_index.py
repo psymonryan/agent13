@@ -531,6 +531,65 @@ class TestHandoffSeed:
         seed = [d for n, d in events if n == "truth_seed"][0]
         assert seed["for_user_carried"] == 2
 
+    def test_the_record_moved_line_sits_above_the_index(self):
+        """The qualifier travels with the items, INSIDE the block.
+
+        The predicate is stubbed here (this file's records have no filesystem);
+        the real stat is pinned in tests/test_durable_records.py. What is
+        pinned HERE is the wiring: the flag reaches the renderer, the line is
+        the block's last line, and the whole block stays above the index.
+        """
+        records = _records(
+            NUMBERED_RECORD,
+            journal=_handoff_journal(["3.1"], ["scope call: continue?"]),
+            index=True,
+        )
+        records.for_user_record_moved = MagicMock(return_value=True)
+        events = []
+        with (
+            patch("agent13.debug_log.is_debug_enabled", return_value=True),
+            patch(
+                "agent13.debug_log.log_tps_event",
+                side_effect=lambda name, data: events.append((name, data)),
+            ),
+        ):
+            messages = []
+            records.seed(messages)
+        content = messages[0]["content"]
+
+        assert "the record changed after this entry was written" in content
+        # After the last item (it qualifies them) and above the index.
+        assert content.index("scope call: continue?") < content.index(
+            "the record changed"
+        )
+        assert content.index("FOR THE USER") < content.index("TOPIC INDEX")
+        assert content.index("the record changed") < content.index("TOPIC INDEX")
+
+        seed = [d for n, d in events if n == "truth_seed"][0]
+        assert seed["for_user_record_moved"] is True
+
+    def test_the_flag_is_logged_FALSE_when_the_record_did_not_move(self):
+        """Logged true OR false, so a silent detector is visible in the log."""
+        records = _records(
+            NUMBERED_RECORD,
+            journal=_handoff_journal(["3.1"], ["scope call: continue?"]),
+            index=True,
+        )
+        records.for_user_record_moved = MagicMock(return_value=False)
+        events = []
+        with (
+            patch("agent13.debug_log.is_debug_enabled", return_value=True),
+            patch(
+                "agent13.debug_log.log_tps_event",
+                side_effect=lambda name, data: events.append((name, data)),
+            ),
+        ):
+            messages = []
+            records.seed(messages)
+        assert "the record changed" not in messages[0]["content"]
+        seed = [d for n, d in events if n == "truth_seed"][0]
+        assert seed["for_user_record_moved"] is False
+
 
 class TestCaptureHandoff:
     """The block is written last and persisted append-only.

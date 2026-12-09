@@ -59,7 +59,7 @@ class TestBareCompact:
 
         call = _compact_call(agent)
         assert call is not None
-        _, text, _prio, _int, kind, data = call
+        _, text, _prio, _int, kind, data, _once = call
         assert text == "/compact"
         assert kind == "compact"
         assert data["compact_prompt"] == DEFAULT_COMPACT_PROMPT
@@ -78,7 +78,7 @@ class TestCompactFocus:
 
         call = _compact_call(agent)
         assert call is not None
-        _, text, _prio, _int, kind, data = call
+        _, text, _prio, _int, kind, data, _once = call
         assert text == f"/compact {focus}"
         assert kind == "compact"
         prompt = data["compact_prompt"]
@@ -115,7 +115,7 @@ class TestCompactPromptFlag:
 
         call = _compact_call(agent)
         assert call is not None
-        _, text, _prio, _int, kind, data = call
+        _, text, _prio, _int, kind, data, _once = call
         assert text == "/compact --prompt mycompact"
         assert kind == "compact"
         assert data["compact_prompt"] == "Swap in this prompt."

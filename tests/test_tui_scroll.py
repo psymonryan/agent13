@@ -43,7 +43,7 @@ class ChatPane(VerticalScroll):
         except Exception:
             return True
 
-    async def add_message(self, text: str) -> None:
+    async def add_message(self, text: str, **kwargs) -> None:
         """Add a message by mounting a Static widget."""
         was_at_bottom = self.is_at_bottom()
         message = Static(text, markup=True)

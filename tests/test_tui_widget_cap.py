@@ -141,7 +141,9 @@ async def test_rebuild_bypasses_the_cap(isolated_config):
     from ui.tui import MAX_CHAT_MESSAGES
 
     app = _make_app()
-    app.agent.messages = [{"role": "user", "content": f"u{i}"} for i in range(60)]
+    # Over the cap, so a trim WOULD be visible if the rebuild let one run.
+    count = MAX_CHAT_MESSAGES + 20
+    app.agent.messages = [{"role": "user", "content": f"u{i}"} for i in range(count)]
     async with app.run_test() as pilot:
         await pilot.pause()
         chat = app.query_one("#chat")
@@ -149,8 +151,8 @@ async def test_rebuild_bypasses_the_cap(isolated_config):
         await app._rebuild_chat()
         await pilot.pause()
 
-        assert len(list(chat.children)) == 61, (
-            "60 messages + the 'Rebuilt chat from' status line"
+        assert len(list(chat.children)) == count + 1, (
+            f"{count} messages + the 'Rebuilt chat from' status line"
         )
         assert len(list(chat.children)) > MAX_CHAT_MESSAGES
         assert app._chat_cap_suspends == 0, (
@@ -164,7 +166,9 @@ async def test_next_live_message_trims_after_a_rebuild(isolated_config):
     from ui.tui import MAX_CHAT_MESSAGES
 
     app = _make_app()
-    app.agent.messages = [{"role": "user", "content": f"u{i}"} for i in range(60)]
+    app.agent.messages = [
+        {"role": "user", "content": f"u{i}"} for i in range(MAX_CHAT_MESSAGES + 20)
+    ]
     async with app.run_test() as pilot:
         await pilot.pause()
         chat = app.query_one("#chat")
@@ -205,7 +209,9 @@ async def test_rebuild_status_line_does_not_undo_the_rebuild(isolated_config):
     from ui.tui import MAX_CHAT_MESSAGES
 
     app = _make_app()
-    app.agent.messages = [{"role": "user", "content": f"u{i}"} for i in range(60)]
+    app.agent.messages = [
+        {"role": "user", "content": f"u{i}"} for i in range(MAX_CHAT_MESSAGES + 20)
+    ]
     async with app.run_test() as pilot:
         await pilot.pause()
         chat = app.query_one("#chat")
@@ -242,3 +248,130 @@ def test_cap_is_a_sane_size():
     from ui.tui import MAX_CHAT_MESSAGES
 
     assert 10 <= MAX_CHAT_MESSAGES <= 100
+
+
+# ── Resume / load replay (--continue, /load) ─────────────────────────────────
+
+
+def _spy_replay(app):
+    """Capture the message list handed to the renderer.
+
+    A container widget's own render() is empty (its text lives in child
+    widgets), so matching rendered text proves nothing about WHICH slice was
+    replayed. Capture the argument instead.
+    """
+    captured = {}
+    original = app._rebuild_from_messages
+
+    async def spy(messages):
+        captured["messages"] = list(messages)
+        await original(messages)
+
+    app._rebuild_from_messages = spy
+    return captured
+
+
+@pytest.mark.asyncio
+async def test_resume_replays_only_the_tail(isolated_config):
+    """--continue and /load mount the LAST N messages, not the whole save.
+
+    A loaded save can hold hundreds of messages; mounting them all to show
+    the last few pays the O(tree) mount cost the cap exists to avoid.
+    """
+    from ui.tui import MAX_CHAT_MESSAGES
+
+    app = _make_app()
+    app.agent.messages = [
+        {"role": "user", "content": f"u{i}"} for i in range(MAX_CHAT_MESSAGES * 5)
+    ]
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        chat = app.query_one("#chat")
+        captured = _spy_replay(app)
+
+        await app._replay_loaded_messages()
+        await pilot.pause()
+
+        replayed = captured["messages"]
+        assert len(replayed) == MAX_CHAT_MESSAGES
+        assert replayed[0] is app.agent.messages[-MAX_CHAT_MESSAGES], (
+            "the replay must start at the tail, not at message 0"
+        )
+        assert replayed[-1] is app.agent.messages[-1]
+        assert app.agent.messages[0] not in replayed
+
+        assert len(list(chat.children)) <= MAX_CHAT_MESSAGES
+        assert app._chat_cap_suspends == 0, "the cap must be re-enabled"
+        assert len(app.agent.messages) == MAX_CHAT_MESSAGES * 5, (
+            "the replay is display-only"
+        )
+
+
+@pytest.mark.asyncio
+async def test_resume_says_the_history_is_longer(isolated_config):
+    """The window is not the whole session, so say so - and name the escape."""
+    from ui.tui import MAX_CHAT_MESSAGES
+
+    app = _make_app()
+    app.agent.messages = [
+        {"role": "user", "content": f"u{i}"} for i in range(MAX_CHAT_MESSAGES + 20)
+    ]
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        chat = app.query_one("#chat")
+
+        await app._replay_loaded_messages()
+        await pilot.pause()
+
+        texts = _texts(chat)
+        assert any(
+            f"{MAX_CHAT_MESSAGES + 20} messages in history" in t for t in texts
+        ), f"no footer saying how much history there is: {texts[-1]!r}"
+        assert any("/rebuild" in t for t in texts)
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_short_history_shows_everything(isolated_config):
+    """Under the cap there is nothing to hide and nothing to announce."""
+    app = _make_app()
+    app.agent.messages = [{"role": "user", "content": f"u{i}"} for i in range(5)]
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        chat = app.query_one("#chat")
+
+        await app._replay_loaded_messages()
+        await pilot.pause()
+
+        texts = _texts(chat)
+        assert len(texts) == 5, "every message must be shown"
+        assert "You: u0" in texts, "the oldest message must be on screen"
+        assert not any("/rebuild" in t for t in texts), (
+            "no footer when the whole history is on screen"
+        )
+
+
+@pytest.mark.asyncio
+async def test_resume_enforces_the_cap_when_one_message_is_two_widgets(
+    isolated_config,
+):
+    """One message can render as SEVERAL widgets (reasoning, content, a tool
+    call plus its result), so a window of MAX messages can still be over the
+    cap - and with nothing hidden there is no footer to trigger a trim."""
+    from ui.tui import MAX_CHAT_MESSAGES
+
+    app = _make_app()
+    app.agent.messages = [
+        {"role": "assistant", "content": f"a{i}", "reasoning_content": f"r{i}"}
+        for i in range(MAX_CHAT_MESSAGES)
+    ]
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        chat = app.query_one("#chat")
+
+        await app._replay_loaded_messages()
+        await pilot.pause()
+
+        assert len(list(chat.children)) <= MAX_CHAT_MESSAGES, (
+            "the replay must enforce the cap explicitly, not rely on a footer"
+        )
+        assert app._chat_cap_suspends == 0

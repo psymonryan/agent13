@@ -45,7 +45,10 @@ from agent13.status import parse_token_count
 from agent13.pins import (
     get_pinned_devel,
     get_pinned_reasoning,
+    get_pinned_remove_api_reasoning,
+    get_pinned_tool_calls_in_reasoning,
     get_pinned_toolview,
+    get_tool_pins,
 )
 from agent13.skills import SkillManager, sync_default_skills
 from agent13.snippets import SnippetManager
@@ -96,6 +99,7 @@ async def run_batch_with_display(
     prompt_manager: PromptManager = None,
     system_prompt: str = None,
     remove_reasoning: bool = False,
+    tool_calls_in_reasoning: str = "notify",
     devel_mode: bool = False,
     skills_mode: bool = False,
     connect_mcp: bool = False,
@@ -139,10 +143,12 @@ async def run_batch_with_display(
             skills=skills_mode,
             enabled_tools=_config.enabled_tools or None,
             disabled_tools=_config.disabled_tools or None,
+            tool_pins=get_tool_pins(),
         ),
         execute_tool=execute_tool,
         response_format=response_format,
         remove_reasoning=remove_reasoning,
+        tool_calls_in_reasoning=tool_calls_in_reasoning,
         devel_mode=devel_mode,
         skills_mode=skills_mode,
         priming_enabled=priming_enabled,
@@ -275,23 +281,38 @@ class _HelpFormatter(
     pass
 
 
-def _resolve_widget_collapse(flag, pinned, config_default: bool) -> bool:
-    """Resolve a widget-collapse setting: CLI flag > per-project pin > config.
+def _resolve_setting(flag, pinned, config_default):
+    """Resolve a setting: explicit CLI flag > per-project pin > config.
 
-    The same precedence rule /devel and /sandbox follow: an explicit flag
-    always wins, so the flag stays the only way to override a pin for a
-    single run. ``flag`` is the raw argparse value ("collapsed", "expanded"
-    or None when omitted).
+    The precedence rule /devel, /sandbox and the widget-collapse settings all
+    follow: an explicit flag always wins, so it stays the only way to override
+    a pin for a single run. ``flag`` is the raw argparse value, and the caller
+    must use None for "omitted" (``store_const`` with ``default=None``, not
+    ``store_true``) or the flag cannot be told apart from an explicit False.
     """
     if flag is not None:
-        return flag == "collapsed"
+        return flag
     if pinned is not None:
         return pinned
     return config_default
 
 
+def _resolve_widget_collapse(flag, pinned, config_default: bool) -> bool:
+    """Resolve a widget-collapse setting: CLI flag > per-project pin > config.
+
+    ``flag`` is the raw argparse value ("collapsed", "expanded" or None when
+    omitted) - mapped to a bool here so the precedence rule itself lives in
+    one place (_resolve_setting).
+    """
+    return _resolve_setting(
+        None if flag is None else flag == "collapsed", pinned, config_default
+    )
+
+
 async def async_main():
     """Async main entry point."""
+    from agent13.config import TOOL_CALLS_IN_REASONING_MODES
+
     parser = argparse.ArgumentParser(
         prog="agent13",
         description="agent13 - AI agent with TUI and batch modes",
@@ -385,16 +406,30 @@ Provider names are read from ~/.agent13/config.toml
     )
     parser.add_argument(
         "--remove-api-reasoning",
-        action="store_true",
-        help="Strip reasoning tokens between turns (API context, not display)",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Strip reasoning tokens between turns (API context, not display). "
+        "Overrides the per-project pin and the [context] config value",
     )
     parser.add_argument(
+        "--tool-calls-in-reasoning",
+        choices=TOOL_CALLS_IN_REASONING_MODES,
+        default=None,
+        help="What to do with tool calls the model writes in its reasoning "
+        "field: off (do not scan), notify (say so, never execute - the "
+        "default) or execute. Overrides the per-project pin and the "
+        "[context] config value",
+    )
+    parser.add_argument(
+        "--thinking",
         "--reasoning",
         choices=["collapsed", "expanded"],
         default=None,
         metavar="STATE",
-        help="Reasoning widgets (Thoughts/Reflection) start collapsed or "
-        "expanded. Overrides the per-project pin and the [ui] config value",
+        help="Thinking widgets (Thoughts/Reflection) start collapsed or "
+        "expanded. Overrides the per-project pin and the [ui] config value "
+        "(--reasoning is the old spelling and still works)",
     )
     parser.add_argument(
         "--toolview",
@@ -811,10 +846,26 @@ Provider names are read from ~/.agent13/config.toml
 
     # Widget collapse defaults: explicit flag > per-project pin > [ui] config
     reasoning_collapsed = _resolve_widget_collapse(
-        args.reasoning, get_pinned_reasoning(), cfg.reasoning_collapsed
+        args.thinking, get_pinned_reasoning(), cfg.reasoning_collapsed
     )
     toolview_collapsed = _resolve_widget_collapse(
         args.toolview, get_pinned_toolview(), cfg.toolview_collapsed
+    )
+
+    # API-context reasoning strip: explicit flag > per-project pin > [context]
+    remove_reasoning = _resolve_setting(
+        args.remove_api_reasoning,
+        get_pinned_remove_api_reasoning(),
+        cfg.remove_reasoning,
+    )
+
+    # Reasoning tool calls: explicit flag > per-project pin > [context]. An
+    # unknown value is treated as "off" at the call site, so the fallback here
+    # only has to be a valid mode.
+    tool_calls_in_reasoning = _resolve_setting(
+        args.tool_calls_in_reasoning,
+        get_pinned_tool_calls_in_reasoning(),
+        cfg.tool_calls_in_reasoning,
     )
 
     # Create skill manager (needed for both batch and TUI if skills enabled)
@@ -852,7 +903,8 @@ Provider names are read from ~/.agent13/config.toml
                 prompt_manager=prompt_manager,
                 system_prompt=system_prompt,
                 journal_mode=args.journal,
-                remove_reasoning=args.remove_api_reasoning,
+                remove_reasoning=remove_reasoning,
+                tool_calls_in_reasoning=tool_calls_in_reasoning,
                 devel_mode=devel_mode,
                 skills_mode=include_skills and bool(skill_manager.skills),
                 skill_manager=skill_manager,
@@ -904,7 +956,8 @@ Provider names are read from ~/.agent13/config.toml
                 tool_response_format=args.tool_response,
                 prompt_manager=prompt_manager,
                 system_prompt=system_prompt,
-                remove_reasoning=args.remove_api_reasoning,
+                remove_reasoning=remove_reasoning,
+                tool_calls_in_reasoning=tool_calls_in_reasoning,
                 devel_mode=devel_mode,
                 skills_mode=include_skills and bool(skill_manager.skills),
                 connect_mcp=args.mcp,
@@ -949,7 +1002,8 @@ Provider names are read from ~/.agent13/config.toml
                 prompt_manager=prompt_manager,
                 system_prompt=system_prompt,
                 journal_mode=args.journal,
-                remove_reasoning=args.remove_api_reasoning,
+                remove_reasoning=remove_reasoning,
+                tool_calls_in_reasoning=tool_calls_in_reasoning,
                 devel_mode=devel_mode,
                 skills_mode=include_skills and bool(skill_manager.skills),
                 skill_manager=skill_manager,
@@ -1026,7 +1080,8 @@ Provider names are read from ~/.agent13/config.toml
         system_prompt=system_prompt,
         include_skills=include_skills,
         journal_mode=args.journal,
-        remove_reasoning=args.remove_api_reasoning,
+        remove_reasoning=remove_reasoning,
+        tool_calls_in_reasoning=tool_calls_in_reasoning,
         continue_session=args.continue_session,
         devel_mode=devel_mode,
         spinner_speed=args.spinner,

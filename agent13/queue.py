@@ -26,6 +26,10 @@ class QueueItem:
     )
     status: ItemStatus = ItemStatus.PENDING
     data: dict = None  # Optional metadata (e.g. {"mode": "all", "keep_turns": 3})
+    # One-shot reasoning_effort for THIS item's turn only (the `?` prefix).
+    # None = use the session level. Travels with the item so a queued `?`
+    # message keeps its override no matter what else lands in the queue.
+    reasoning_once: str | None = None
 
 
 class AgentQueue:
@@ -51,6 +55,7 @@ class AgentQueue:
         interrupt: bool = False,
         kind: str = "prompt",
         data: dict = None,
+        reasoning_once: str | None = None,
     ) -> int:
         """Add item to queue. Returns item ID.
 
@@ -59,6 +64,8 @@ class AgentQueue:
             priority: If True, insert after interrupt items, before normal items
             interrupt: If True, insert at front and trigger agent loop break
             data: Optional metadata dict carried with the item
+            reasoning_once: One-shot reasoning_effort for this item's turn
+                (the `?` prefix); None = use the session level
 
         Order (front to back): interrupt items -> priority items -> normal items
         """
@@ -70,6 +77,7 @@ class AgentQueue:
             interrupt=interrupt,
             kind=kind,
             data=data,
+            reasoning_once=reasoning_once,
         )
 
         if interrupt:

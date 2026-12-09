@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-09
+
+### Added
+
+- **Reasoning control** - `/reasoning <level>` sets the effort level that the agent sends to the backend. The levels are `off`, `none`, `low`, `medium`, `high`, `xhigh` and `max`. A `?` before a message sends one quick turn at the configured quick level. If the model has a `:nothink` variant, the quick dial uses it, so the base model cache stays shared.
+- **Per-project tool and MCP pins** - `/tools on|off|reset <name>` and `/mcp on|off|reset <server>` change one project only. `/tools configure` and `/mcp configure` open a panel, and you tick the rows that you want. Tab completion lists the names. A change applies at the next message.
+- **Reasoning tool-call gate** - `[context] tool_calls_in_reasoning` sets what happens when a model writes a tool call in its reasoning text. The values are `off`, `notify` (default) and `execute`. The `--tool-calls-in-reasoning` flag and the `/tool-calls-in-reasoning` command set the value too.
+- **Restart owner tag** - the chain record marks each next action as `(USER)` or `(AGENT)`. A restarted session reads the tag, so it does not change the task by accident.
+- **Carried item flags** - the record marks a "for you" item when the truth file changed after the entry.
+
+### Fixed
+
+- The 0.7.0 wheel did not start on a new install. A newer version of the HTTP client rejected the timeout object that agent13 gave it. agent13 now builds the timeout with the OpenAI library's own class, and the wheel pins the HTTP client to a compatible version.
+- A refused or aborted backend request now retries three times. If the retries fail, the turn parks and `/resume` continues it. The turn no longer ends as if the model had finished.
+- `/quit` after `/pause` could stop the agent with the CPU at 100%. The agent now leaves the polite lock wait when it stops.
+- `/delete q` on the last queued item now returns the agent to idle. It no longer stays paused with an empty queue, and the status bar no longer shows a stale queue count.
+- `/delete q` during a polite lock wait now ends the wait immediately. It no longer continues until the other agent releases the lock.
+- `--continue` and `/load` now replay only the recent window of messages, not the full history.
+
+### Changed
+
+- The live chat now keeps 80 messages. The old limit was 40. Use `/rebuild` to show all messages, or `/rebuild N` to only include the last N messages
+- The command that folds the reasoning and tool widgets in the chat is now `/thinking`. It was `/reasoning`. The new `/reasoning` command sets the effort level.
+- `/remove-api-reasoning` now takes `on`, `off`, `pin` and `unpin`, like the other commands. A bare command shows the current state.
+
 ## [0.7.0] - 2026-11-26
 
 ### Added

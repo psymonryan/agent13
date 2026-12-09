@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from agent13.mindmap import STORE
+from tests.helpers import path_matches
 from tests.test_mindmap import _topic, _uuid, make_map, simple_map
 from tools import execute_tool, get_tools
 
@@ -104,7 +105,7 @@ class TestReadMapTool:
 
     async def test_missing_file_names_the_directory(self, tmp_path):
         out = await execute_tool("read_map", {"filepath": str(tmp_path / "nope.itmz")})
-        assert str(tmp_path) in _error(out)
+        assert path_matches(tmp_path, _error(out))
 
     async def test_not_a_map(self, tmp_path):
         bad = tmp_path / "x.itmz"
@@ -423,7 +424,7 @@ class TestCreateMapTool:
                 "create_map", {"filepath": str(path), "root_text": "IPSec FY27"}
             )
         )
-        assert f"created {path}" in out
+        assert path_matches(f"created {path}", out)
         assert "  root " in out
         assert "new version: " in out
         assert path.exists()

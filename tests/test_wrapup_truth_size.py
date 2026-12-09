@@ -61,7 +61,7 @@ def stub_llm_turn(agent, on_call=None):
     """Replace _llm_turn with a recorder; returns the call list."""
     calls = []
 
-    async def fake(_polite_acquired=False):
+    async def fake(_polite_acquired=False, **kwargs):
         calls.append(1)
         if on_call:
             on_call(len(calls))

@@ -907,6 +907,26 @@ class MCPManager:
             for name in self.servers
         }
 
+    def get_connected_tool_names(self) -> dict[str, list[str]]:
+        """{server: [tool URIs]} for CONNECTED servers only, names sorted.
+
+        The PINS view, not the status view: ``get_server_info`` lists every
+        server the manager has seen (including ones torn down, whose tool
+        records linger), which is what the status display wants. A tool row
+        may only claim a tool the model is actually offered, so this one
+        filters on the live status.
+
+        A tool's name is its full URI, ``mcp://<server>/<tool>`` - the same
+        string the schema carries and the same one the config filter and the
+        pins are applied to (``Agent.get_all_tools``), so it is also the pin
+        key. Nothing translates between the two.
+        """
+        return {
+            name: sorted(t.name for t in self.tools if t.server_name == name)
+            for name, server in self.servers.items()
+            if server.status == "connected"
+        }
+
     def is_connected(self) -> bool:
         """Check if any MCP server is currently connected.
 

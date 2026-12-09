@@ -118,7 +118,7 @@ class TestContinueIncompleteTurnStatus:
 
         agent._handlers.append(capture_status_change)
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             statuses_at_llm_turn.append(agent.status.value)
             return None
 
@@ -172,7 +172,7 @@ class TestContinueIncompleteTurnStatus:
             statuses_at_tool_exec.append(agent.status.value)
             return "ok"
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             return None
 
         with (
@@ -304,7 +304,7 @@ class TestMidTurnResumeStatus:
         async def fake_execute_tool(name, args):
             return "ok"
 
-        async def fake_llm_turn(_polite_acquired=False):
+        async def fake_llm_turn(_polite_acquired=False, **kwargs):
             return None
 
         agent._wait_if_paused = fake_wait_if_paused

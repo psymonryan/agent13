@@ -268,6 +268,11 @@ def _delete_queue(agent, spec: str) -> CommandResult:
             # This shouldn't happen if parsing is correct, but handle it
             return CommandResult(False, f"Failed to remove queue item at index {idx}")
 
+    # A pause whose queue has just drained has nothing left to wait for.
+    # Without this the agent sits in pause mode - and the status bar keeps
+    # its stale count - until the user types /resume.
+    agent.release_pause_if_queue_empty()
+
     # Build response
     if len(removed_items) == 1:
         text_preview = removed_items[0].text[:50]
@@ -275,12 +280,14 @@ def _delete_queue(agent, spec: str) -> CommandResult:
             True,
             f"Removed queue item: {text_preview}",
             {"kind": "queue"},
+            refresh_status=True,
         )
     else:
         return CommandResult(
             True,
             f"Removed {len(removed_items)} queue items ({indices[0]}-{indices[-1]})",
             {"kind": "queue"},
+            refresh_status=True,
         )
 
 
@@ -318,7 +325,11 @@ def execute_retry(agent, args: str = "") -> CommandResult:
 
     Returns CommandResult with data["user_text"] on success.
     """
-    from agent13.prompts import PRIMING_PROMPT, PRIMING_RESPONSE, JOURNAL_USER_MESSAGE_PREFIX
+    from agent13.prompts import (
+        PRIMING_PROMPT,
+        PRIMING_RESPONSE,
+        JOURNAL_USER_MESSAGE_PREFIX,
+    )
     from agent13.message_history import content_to_text
 
     def _strip_journal_prefix(content) -> str:
@@ -335,7 +346,7 @@ def execute_retry(agent, args: str = "") -> CommandResult:
         text = content_to_text(content)
         prefix = JOURNAL_USER_MESSAGE_PREFIX + ' "'
         if text.startswith(prefix) and text.endswith('"') and len(text) > len(prefix):
-            return text[len(prefix):-1]
+            return text[len(prefix) : -1]
         return text
 
     if not agent.is_idle:
@@ -371,9 +382,7 @@ def execute_retry(agent, args: str = "") -> CommandResult:
 
     last_group = groups[target_idx]
     first_msg_idx = last_group[0]
-    user_text = _strip_journal_prefix(
-        agent.messages[first_msg_idx].get("content", "")
-    )
+    user_text = _strip_journal_prefix(agent.messages[first_msg_idx].get("content", ""))
 
     for idx in sorted(last_group, reverse=True):
         del agent.messages[idx]
@@ -622,13 +631,246 @@ def execute_cwd(agent, args: str) -> CommandResult:
     return CommandResult(True, f"Working directory changed to: {target}")
 
 
-def execute_tools(agent, args: str = "") -> CommandResult:
-    """Execute /tools - this session's tool usage statistics.
+# ── /tools: usage statistics, and the per-project tool pins ──────────────────
+_TOOLS_USAGE = (
+    "Usage: /tools [configure|on|off|reset]\n"
+    "  /tools                 this session's tool usage statistics\n"
+    "  /tools configure       choose the tools for THIS project (panel)\n"
+    "  /tools on|off <name>   pin a tool on/off for this project\n"
+    "                         a built-in name, or mcp://<server>/<tool>\n"
+    "  /tools reset <name>    clear the pin (inherit the config filter)"
+)
 
-    Args are ignored (there are none). Per tool: calls, successes, the mode
-    breakdown, and the argument-combination breakdown (only when a tool was
-    called with more than one combination - a single row is noise).
+# One wording for the cost, in one place: the tool block sits at the FRONT of
+# the request, so the turn that applies a pin change is a full re-prompt.
+# Shared by /mcp and /tools.
+_APPLIES_NEXT = (
+    "\n  applies on your next message - that turn re-reads the full context"
+)
+
+
+def _state_word(on: bool) -> str:
+    return "on" if on else "off"
+
+
+def _known_tool_names() -> list[str]:
+    """Every BUILT-IN tool name, sorted. MCP names come from the manager."""
+    from tools import get_tool_names
+
+    try:
+        return sorted(get_tool_names())
+    except Exception:
+        return []
+
+
+def _mcp_tool_names(agent) -> dict[str, list[str]]:
+    """{server: [tool URIs]} for the CONNECTED MCP servers, {} when none.
+
+    Only CONNECTED servers: a server's tool names are learned when it
+    connects, so one that is off (or pinned off, or not yet applied) has no
+    names to offer. That is exactly why the tools panel cannot show a new
+    server's tools until the pending change has been applied.
     """
+    mcp = getattr(agent, "mcp", None)
+    if mcp is None:
+        return {}
+    try:
+        return mcp.get_connected_tool_names()
+    except Exception:
+        return {}
+
+
+def _mcp_tool_name_set(agent) -> set[str]:
+    """Every tool name the connected MCP servers offer right now."""
+    return {name for names in _mcp_tool_names(agent).values() for name in names}
+
+
+def _pinnable_tool_names(agent) -> list[str]:
+    """Every name ``/tools on|off|reset`` accepts, sorted.
+
+    The built-in tools, the tools of the CONNECTED MCP servers, and any name
+    that already carries a pin. The last group is what makes a pin always
+    clearable: its tool can vanish (its server disconnected, a built-in
+    removed) and the pin would otherwise be unreachable - a trap.
+    """
+    from agent13.pins import get_tool_pins
+
+    try:
+        pins = set(get_tool_pins())
+    except Exception:
+        pins = set()
+    return sorted(set(_known_tool_names()) | _mcp_tool_name_set(agent) | pins)
+
+
+def _tool_name_list(agent) -> str:
+    """The valid names, GROUPED, for an error message.
+
+    One line per source: the built-ins, then one per connected MCP server. A
+    flat list of thirty names is unreadable, and the grouping is the only
+    thing that says which server a URI belongs to. Pins that are not in
+    either group are listed last, because the command DOES accept them.
+    """
+    builtins = _known_tool_names()
+    servers = _mcp_tool_names(agent)
+    lines = ["  Built-in: " + (", ".join(builtins) or "(none)")]
+    for server, names in sorted(servers.items()):
+        lines.append(f"  {server}: " + (", ".join(names) or "(none)"))
+    try:
+        from agent13.pins import get_tool_pins
+
+        stray = sorted(set(get_tool_pins()) - set(builtins) - _mcp_tool_name_set(agent))
+    except Exception:
+        stray = []
+    if stray:
+        lines.append("  Pinned (not available now): " + ", ".join(stray))
+    return "\n".join(lines)
+
+
+def _agent_tool_names(agent) -> set[str]:
+    """The tool names the agent is offered RIGHT NOW (its live schema list)."""
+    try:
+        schemas = list(getattr(agent, "tools", None) or [])
+    except TypeError:
+        return set()
+    names = set()
+    for schema in schemas:
+        try:
+            names.add(schema["function"]["name"])
+        except (TypeError, KeyError, IndexError):
+            continue
+    return names
+
+
+def tool_rows(agent) -> list[tuple[str, str, bool]]:
+    """``(name, state label, on)`` for every pinnable tool, sorted by name.
+
+    The single source of the row shape, shared by the /tools listing (every
+    front-end) and the configure panel: "off" alone cannot tell a tool switched
+    off FOR THIS PROJECT from one the config filter excludes everywhere, so the
+    label always names its source. A pinned name that is no longer a tool is
+    listed too, so it can be cleared.
+
+    The rows are the built-in tools AND the tools of the connected MCP
+    servers, which need no separate "server" column: an MCP tool's NAME is
+    ``mcp://<server>/<tool>``, so the row label and the pin key both carry the
+    server, and sorting groups each server's tools together.
+
+    A tool the agent is not offered RIGHT NOW is marked, because the label
+    would otherwise claim a tool is on while the model cannot call it: its
+    group may be out of mode (devel/skills), its MCP server may be
+    disconnected, or a pending change may not have been applied yet (pins
+    apply on the next turn). Pinning such a tool is still meaningful - it
+    decides the tool's state once the group is in mode or the server is up.
+    """
+    from agent13.config import get_config, tool_state
+    from agent13.pins import get_tool_pins
+
+    config = get_config()
+    pins = get_tool_pins()
+    # Built-ins the agent is offered now, PLUS the connected MCP servers'
+    # tools. Those are merged into the request per turn and never live in
+    # ``agent.tools``, so reading only that would mark every MCP row missing.
+    available = _agent_tool_names(agent) | _mcp_tool_name_set(agent)
+    rows = []
+    for name in _pinnable_tool_names(agent):
+        on, source = tool_state(
+            name, config.enabled_tools, config.disabled_tools, pins
+        )
+        label = f"{_state_word(on)} ({source})"
+        if on and name not in available:
+            label += " - not available"
+        rows.append((name, label, on))
+    return rows
+
+
+def _tools_state_lines(agent) -> list[str]:
+    """The /tools listing: one source-aware line per built-in tool."""
+    return [f"  {name}: {label}" for name, label, _on in tool_rows(agent)]
+
+
+def _tools_configure_text(agent) -> str:
+    """What a front-end WITHOUT a panel prints for /tools configure."""
+    lines = ["Tools for this project:"]
+    lines += _tools_state_lines(agent) or ["  (none)"]
+    lines += [
+        "",
+        "  Change one with /tools on|off|reset <name> (no panel here).",
+    ]
+    return "\n".join(lines)
+
+
+def _tools_set_pin(agent, verb: str, name: str) -> CommandResult:
+    """Write (or clear) a tool pin, then DEFER the apply to the next turn.
+
+    The name is validated STRICTLY against the pinnable names - the built-ins,
+    the connected MCP servers' tools, and anything already pinned: a typo must
+    be an error, not a pin on a name that can never match.
+    """
+    from agent13.config import get_config, tool_state
+    from agent13.pins import get_tool_pins, remove_tool_pin, set_tool_pin
+
+    if not name:
+        return CommandResult(
+            False, f"Usage: /tools {verb} <name>\n{_tool_name_list(agent)}"
+        )
+    if name not in _pinnable_tool_names(agent):
+        return CommandResult(False, f"Unknown tool: {name}\n{_tool_name_list(agent)}")
+
+    config = get_config()
+    was_on, was_source = tool_state(
+        name, config.enabled_tools, config.disabled_tools, get_tool_pins()
+    )
+
+    if verb == "reset":
+        if not remove_tool_pin(name):
+            return CommandResult(
+                True,
+                f"{name}: no project pin to clear - already "
+                f"{_state_word(was_on)} ({was_source})",
+            )
+    else:
+        set_tool_pin(name, verb)
+
+    now_on, now_source = tool_state(
+        name, config.enabled_tools, config.disabled_tools, get_tool_pins()
+    )
+    if verb == "reset":
+        head = f"{name}: pin cleared - now {_state_word(now_on)} ({now_source})"
+    else:
+        head = (
+            f"{name}: {_state_word(now_on)} for this project "
+            f"(was {_state_word(was_on)} ({was_source}))"
+        )
+    agent.mark_tool_config_dirty()
+    return CommandResult(True, head + _APPLIES_NEXT)
+
+
+def execute_tools(agent, args: str = "") -> CommandResult:
+    """Execute /tools - usage statistics, or this project's tool pins.
+
+    Bare /tools is the usage listing (unchanged). The verbs mirror /mcp:
+    ``configure`` opens the selection panel in the TUI (every other front-end
+    prints the text) and ``on|off|reset`` write or clear a pin for one EXACT
+    tool name, applied on the next turn.
+
+    Per tool: calls, successes, the mode breakdown, and the
+    argument-combination breakdown (only when a tool was called with more than
+    one combination - a single row is noise).
+    """
+    parts = args.strip().split(maxsplit=1)
+    subcmd = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if subcmd == "configure":
+        return CommandResult(
+            True, _tools_configure_text(agent), {"tools_configure": True}
+        )
+    if subcmd in ("on", "off", "reset"):
+        return _tools_set_pin(agent, subcmd, rest)
+    if subcmd:
+        return CommandResult(False, _TOOLS_USAGE)
+
+    # ── Usage statistics ──
     from agent13.status import get_tool_stats_summary
 
     summary = get_tool_stats_summary(agent)
@@ -661,22 +903,97 @@ def execute_tools(agent, args: str = "") -> CommandResult:
 
 
 _MCP_USAGE = (
-    "Usage: /mcp [connect|disconnect|reload]\n"
-    "  /mcp             list servers and their tools\n"
-    "  /mcp connect     connect to all configured servers\n"
-    "  /mcp disconnect  disconnect from all servers\n"
-    "  /mcp reload      reconnect (re-read the server config)"
+    "Usage: /mcp [connect|disconnect|reload|configure|on|off|reset]\n"
+    "  /mcp                  list servers, their tools and their state\n"
+    "  /mcp configure        choose the servers for THIS project (panel)\n"
+    "  /mcp on|off <server>  pin a server on/off for this project\n"
+    "  /mcp reset <server>   clear the pin (inherit the global setting)\n"
+    "  /mcp connect          connect to all configured servers\n"
+    "  /mcp disconnect       disconnect from all servers\n"
+    "  /mcp reload           reconnect (re-read the server config)"
 )
 
 
-def execute_mcp(agent, args: str) -> CommandResult:
-    """Execute /mcp - list MCP servers, or start a connection change.
+def _mcp_state_lines(agent) -> list[str]:
+    """One source-aware line per CONFIGURED server, pinned-off ones included.
 
-    The listing is synchronous. connect/disconnect/reload are async, so the
-    handler does the pre-checks and leaves the action in data["mcp_action"];
-    the front-end awaits run_mcp_action() and renders what it returns.
+    The source is the point: "off" alone cannot tell a server switched off for
+    THIS project from one that is off everywhere.
     """
-    subcmd = args.strip().split(maxsplit=1)[0].lower() if args.strip() else ""
+    from agent13.config import get_config, mcp_server_state
+    from agent13.pins import get_mcp_pins
+
+    pins = get_mcp_pins()
+    lines = []
+    for server in get_config().mcp_servers:
+        on, source = mcp_server_state(server, pins)
+        lines.append(f"  {server.name}: {_state_word(on)} ({source})")
+    return lines
+
+
+def _mcp_configure_text(agent) -> str:
+    """What a front-end WITHOUT a panel prints for /mcp configure."""
+    lines = ["MCP servers for this project:"]
+    lines += _mcp_state_lines(agent) or ["  (none configured)"]
+    lines += [
+        "",
+        "  Change one with /mcp on|off|reset <server> (no panel here).",
+    ]
+    return "\n".join(lines)
+
+
+def _mcp_set_pin(agent, verb: str, server: str) -> CommandResult:
+    """Write (or clear) a project pin, then DEFER the apply to the next turn."""
+    from agent13.config import get_config, mcp_server_state
+    from agent13.pins import get_mcp_pins, remove_mcp_pin, set_mcp_pin
+
+    servers = {s.name: s for s in get_config().mcp_servers}
+    names = ", ".join(sorted(servers)) or "(none configured)"
+
+    if not server:
+        return CommandResult(False, f"Usage: /mcp {verb} <server>\n  Servers: {names}")
+    if server not in servers:
+        return CommandResult(
+            False, f"Unknown MCP server: {server}\n  Servers: {names}"
+        )
+
+    was_on, was_source = mcp_server_state(servers[server], get_mcp_pins())
+
+    if verb == "reset":
+        if not remove_mcp_pin(server):
+            return CommandResult(
+                True,
+                f"{server}: no project pin to clear - already "
+                f"{_state_word(was_on)} ({was_source})",
+            )
+    else:
+        set_mcp_pin(server, verb)
+
+    now_on, now_source = mcp_server_state(servers[server], get_mcp_pins())
+    if verb == "reset":
+        head = f"{server}: pin cleared - now {_state_word(now_on)} ({now_source})"
+    else:
+        head = (
+            f"{server}: {_state_word(now_on)} for this project "
+            f"(was {_state_word(was_on)} ({was_source}))"
+        )
+    agent.mark_tool_config_dirty()
+    return CommandResult(True, head + _APPLIES_NEXT)
+
+
+def execute_mcp(agent, args: str) -> CommandResult:
+    """Execute /mcp - list MCP servers, pin them, or start a connection change.
+
+    The listing and the pin writes are synchronous. connect/disconnect/reload
+    are async, so the handler does the pre-checks and leaves the action in
+    data["mcp_action"]; the front-end awaits run_mcp_action() and renders what
+    it returns. ``/mcp configure`` leaves data["mcp_configure"]: the TUI opens
+    the selection panel for it, every other front-end prints the text.
+    """
+    stripped = args.strip()
+    parts = stripped.split(maxsplit=1)
+    subcmd = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
 
     if subcmd == "connect":
         if not agent._mcp_server_configs:
@@ -695,9 +1012,22 @@ def execute_mcp(agent, args: str) -> CommandResult:
     if subcmd == "reload":
         if not agent.mcp:
             return CommandResult(False, "MCP not initialized (no servers configured)")
+        return CommandResult(True, "Reloading MCP servers...", {"mcp_action": "reload"})
+
+    if subcmd == "configure":
+        from agent13.config import get_config
+
+        if not get_config().mcp_servers:
+            return CommandResult(
+                False,
+                "No MCP servers configured - add an [[mcp_servers]] to config.toml",
+            )
         return CommandResult(
-            True, "Reloading MCP servers...", {"mcp_action": "reload"}
+            True, _mcp_configure_text(agent), {"mcp_configure": True}
         )
+
+    if subcmd in ("on", "off", "reset"):
+        return _mcp_set_pin(agent, subcmd, rest)
 
     if subcmd:
         return CommandResult(False, _MCP_USAGE)
@@ -706,12 +1036,18 @@ def execute_mcp(agent, args: str) -> CommandResult:
     from ui.display import format_mcp_servers
 
     configured = len(agent._mcp_server_configs)
+    state_block = "\n".join(_mcp_state_lines(agent))
+    if state_block:
+        state_block += "\n"
+
     if not agent.mcp:
         return CommandResult(
             True,
             "MCP Status:\n"
             "  Status: Not initialized\n"
             f"  Configured servers: {configured}\n"
+            "\n"
+            f"{state_block}"
             "\n"
             "Use /mcp connect to connect to MCP servers.",
             pane="mcp",
@@ -724,11 +1060,17 @@ def execute_mcp(agent, args: str) -> CommandResult:
             "MCP Status:\n"
             f"  Configured servers: {configured}\n"
             "\n"
+            f"{state_block}"
+            "\n"
             "Use /mcp connect to connect to servers.",
             pane="mcp",
         )
 
-    return CommandResult(True, format_mcp_servers(servers, use_rich=False), pane="mcp")
+    return CommandResult(
+        True,
+        format_mcp_servers(servers, use_rich=False) + "\n\n" + state_block,
+        pane="mcp",
+    )
 
 
 async def run_mcp_action(agent, action: str) -> tuple[bool, str]:
@@ -881,41 +1223,382 @@ def execute_provider(agent, args: str) -> CommandResult:
 # ---------------------------------------------------------------------------
 
 _REMOVE_REASONING_USAGE = (
-    "Usage: /remove-api-reasoning [on|off]\n"
-    "  /remove-api-reasoning on - Strip reasoning between turns (API context)\n"
-    "  /remove-api-reasoning off - Preserve reasoning between turns\n"
-    "  To fold the widgets in the chat, use /reasoning hide"
+    "Usage: /remove-api-reasoning on | off | pin | unpin\n"
+    "  on    - strip reasoning tokens between turns (API context)\n"
+    "  off   - preserve reasoning tokens between turns\n"
+    "  pin   - keep the current setting for this project (startup default)\n"
+    "  unpin - remove the project pin\n"
+    "  /remove-api-reasoning  - show the current setting\n"
+    "  To fold the widgets in the chat, use /thinking hide"
 )
+
+# The switch's states live in agent13.config (one home, shared with config
+# validation and the CLI flag's choices). They are imported lazily, because
+# this module keeps every agent13 import inside a function.
+_TOOL_CALLS_IN_REASONING_USAGE = (
+    "Usage: /tool-calls-in-reasoning off | notify | execute | pin | unpin\n"
+    "  off     - do not scan reasoning for tool calls\n"
+    "  notify  - report tool calls found in reasoning, never execute (default)\n"
+    "  execute - run tool calls found in reasoning\n"
+    "  pin     - keep the current setting for this project (startup default)\n"
+    "  unpin   - remove the project pin\n"
+    "  /tool-calls-in-reasoning  - show the current setting"
+)
+
+_REASONING_EFFORT_USAGE = (
+    "Usage: /reasoning [level] | pin | unpin | quick [value]"
+    " | quick pin | quick unpin\n"
+    "  /reasoning            show both dials (session + quick) and their sources\n"
+    "  /reasoning off        send no reasoning_effort parameter - the model\n"
+    "                        name's own suffix governs (default)\n"
+    "  /reasoning none       request no reasoning (model-dependent: true zero\n"
+    "                        on DeepSeek, a floor on gpt-oss, MORE thinking on GLM)\n"
+    "  /reasoning low|medium|high|xhigh|max  send that effort level\n"
+    "  /reasoning pin        pin the current session level for this project\n"
+    "  /reasoning unpin      remove the session-level pin\n"
+    "  /reasoning quick      show the quick value - what the ? one-shot sends\n"
+    "                        (default :nothink: a model variant that switches\n"
+    "                        thinking OFF, or low on a model without one)\n"
+    "  /reasoning quick <level>  set the quick value to an effort level\n"
+    "  /reasoning quick :<suffix>  use a model VARIANT instead (e.g. :nothink)\n"
+    "                        - appends the suffix to whatever model you are on,\n"
+    "                        so the setting is portable across models. The\n"
+    "                        variant's template HARD-suppresses thinking. The\n"
+    "                        first switch in a session is a full re-prefill -\n"
+    "                        each lineage is warm only once used.\n"
+    "  /reasoning quick pin|unpin  pin/unpin the quick value for this project\n"
+    '  Tip: a message starting with ? (e.g. "?What did you mean by X") sends\n'
+    "  the quick value once - it does not change the session level.\n"
+    "  System turns (wrap-up, compaction) always reason at the model default."
+)
+
+
+def _variant_resolves(agent, suffix: str) -> bool:
+    """True when the CURRENT model exposes this variant suffix (":nothink").
+
+    Resolution is live, not cached: the user can switch models mid-session
+    and the quick setting follows. An agent without the helper (a test
+    stub) resolves nothing, which is the honest answer.
+    """
+    try:
+        return suffix in agent.model_variants()
+    except Exception:
+        return False
+
+
+def _quick_detail(agent, quick: str) -> str:
+    """What the quick dial sends on the wire, in one line.
+
+    A quick value is a LEVEL ("low") or a model-VARIANT suffix (":nothink").
+    The suffix resolves at SEND time against the provider's model list, so
+    the answer here is the current state, not a promise: when the current
+    model has no such variant the send falls back to QUICK_FALLBACK_LEVEL
+    (Agent._resolve_reasoning_effort).
+    """
+    from agent13.core import QUICK_FALLBACK_LEVEL, is_variant_suffix
+
+    if is_variant_suffix(quick):
+        model = getattr(agent, "model", "") or ""
+        if _variant_resolves(agent, quick):
+            return (
+                f"? messages use model {model}{quick}"
+                " (no reasoning_effort parameter)"
+            )
+        return (
+            f"? messages fall back to reasoning_effort:"
+            f" {QUICK_FALLBACK_LEVEL!r} - {model}{quick} is not in this"
+            " provider's model list"
+        )
+    if quick == "off":
+        return "? messages send no reasoning_effort parameter"
+    return f"? messages send reasoning_effort: {quick!r} (one-shot)"
+
+
+def execute_reasoning_effort(agent, args: str) -> CommandResult:
+    """Execute /reasoning - the back-end reasoning_effort request parameter.
+
+    "off" sends nothing (the model name's own suffix convention governs);
+    every other level is sent as the request's reasoning_effort value on USER
+    turns. System turns (wrap-up, compaction, goal questions) never carry it.
+    """
+    from agent13.core import (
+        DEFAULT_QUICK_VALUE,
+        REASONING_EFFORT_LEVELS,
+        is_variant_suffix,
+    )
+    from agent13.pins import (
+        get_pinned_reasoning_effort,
+        get_pinned_reasoning_quick,
+        pin_reasoning_effort,
+        pin_reasoning_quick,
+        unpin_reasoning_effort,
+        unpin_reasoning_quick,
+    )
+
+    # Case is preserved beside the lowered form: a model-variant suffix
+    # (":NoThink") must reach the provider's case-sensitive model list
+    # verbatim, so the raw remainder is what gets stored.
+    raw = args.strip()
+    args = raw.lower()
+
+    # ---- the quick dial: /reasoning quick [value|:variant] | quick pin|unpin
+    if args == "quick" or args.startswith("quick "):
+        rest_raw = raw[len("quick") :].strip()
+        rest = rest_raw.lower()
+        if not rest:
+            quick = getattr(agent, "reasoning_quick_level", DEFAULT_QUICK_VALUE)
+            pinned_quick = get_pinned_reasoning_quick()
+            source = "pin" if pinned_quick == quick else "default"
+            detail = _quick_detail(agent, quick)
+            msg = f"Quick: {quick} ({source})\n  {detail}"
+            if pinned_quick and pinned_quick != quick:
+                msg += f"\n  Pinned quick value for this project: {pinned_quick}"
+            return CommandResult(
+                True, msg, {"quick": quick, "pinned": pinned_quick}
+            )
+        if rest == "pin":
+            quick = getattr(agent, "reasoning_quick_level", DEFAULT_QUICK_VALUE)
+            if quick == "off":
+                return CommandResult(
+                    False,
+                    "Nothing to pin - the quick value is off (no parameter is"
+                    " sent).\n  Set a value first (e.g. /reasoning quick low),"
+                    " then /reasoning quick pin",
+                )
+            pin_reasoning_quick(quick)
+            msg = (
+                f"Pinned quick value '{quick}' for this project"
+                " - ? messages use it on startup here"
+            )
+            if is_variant_suffix(quick) and not _variant_resolves(agent, quick):
+                # Pinning is still right (the pin follows the model), but say
+                # out loud that this model has no such variant.
+                msg += f"\n  Note: {_quick_detail(agent, quick)}"
+            return CommandResult(True, msg)
+        if rest == "unpin":
+            removed = unpin_reasoning_quick()
+            if not removed:
+                return CommandResult(False, "No quick-value pin for this project")
+            return CommandResult(
+                True, "Removed the quick-value pin for this project"
+            )
+        # A quick value is a level OR a model-variant suffix (":nothink").
+        # A suffix keeps its raw case: the provider's model list is
+        # case-sensitive and the value is matched against it at send time.
+        if rest in REASONING_EFFORT_LEVELS:
+            value = rest
+        elif is_variant_suffix(rest_raw):
+            value = rest_raw
+        else:
+            return CommandResult(
+                False,
+                f"Unknown quick value: {rest_raw!r}\n{_REASONING_EFFORT_USAGE}",
+            )
+        agent.reasoning_quick_level = value
+        return CommandResult(
+            True,
+            f"Quick: {value} - {_quick_detail(agent, value)}",
+            {"quick": value},
+        )
+
+    if not args:
+        level = agent.reasoning_effort_level
+        pinned = get_pinned_reasoning_effort()
+        source = "pin" if pinned == level else "session"
+        if level == "off":
+            detail = (
+                "no reasoning_effort parameter is sent; the model name's suffix governs"
+            )
+        else:
+            detail = f"user turns send reasoning_effort: {level!r}"
+        msg = f"Reasoning effort: {level} ({source})\n  {detail}"
+        if pinned and pinned != level:
+            msg += f"\n  Pinned level for this project: {pinned}"
+        quick = getattr(agent, "reasoning_quick_level", DEFAULT_QUICK_VALUE)
+        pinned_quick = get_pinned_reasoning_quick()
+        quick_source = "pin" if pinned_quick == quick else "default"
+        msg += (
+            f"\n  Quick: {quick} ({quick_source})"
+            f"\n    {_quick_detail(agent, quick)}"
+            " (/reasoning quick <value> to change)"
+        )
+        return CommandResult(
+            True,
+            msg,
+            {"level": level, "pinned": pinned, "quick": quick},
+        )
+
+    if args == "pin":
+        level = agent.reasoning_effort_level
+        if level == "off":
+            return CommandResult(
+                False,
+                "Nothing to pin - the level is off (no parameter is sent).\n"
+                "  Set a level first (e.g. /reasoning none), then /reasoning pin",
+            )
+        pin_reasoning_effort(level)
+        return CommandResult(
+            True,
+            f"Pinned reasoning effort '{level}' for this project"
+            " - applies on startup here",
+        )
+
+    if args == "unpin":
+        removed = unpin_reasoning_effort()
+        if not removed:
+            return CommandResult(False, "No reasoning-effort pin for this project")
+        return CommandResult(True, "Removed the reasoning-effort pin for this project")
+
+    if args not in REASONING_EFFORT_LEVELS:
+        return CommandResult(
+            False,
+            f"Unknown reasoning level: {args!r}\n{_REASONING_EFFORT_USAGE}",
+        )
+
+    agent.reasoning_effort_level = args
+    if args == "off":
+        state = "no parameter is sent; the model name's suffix governs"
+    else:
+        state = f"user turns send reasoning_effort: {args!r}"
+    return CommandResult(
+        True,
+        f"Reasoning effort: {args} - {state}",
+        {"level": args},
+        refresh_status=True,
+    )
 
 
 def execute_remove_api_reasoning(agent, args: str) -> CommandResult:
     """Execute /remove-api-reasoning - strip reasoning from the API context.
 
-    No args toggles: the setting is a two-state switch, so a bare invocation
-    flips it rather than reporting it.
-    """
-    args = args.strip().lower()
-    if args == "on":
-        agent.remove_reasoning = True
-        return CommandResult(
-            True,
-            "Remove API reasoning enabled\n"
-            "Reasoning tokens will be stripped between turns to save context.",
-        )
-    if args == "off":
-        agent.remove_reasoning = False
-        return CommandResult(
-            True,
-            "Remove API reasoning disabled\n"
-            "Reasoning tokens will be preserved between turns.",
-        )
-    if not args:
-        agent.remove_reasoning = not agent.remove_reasoning
-        status = "on" if agent.remove_reasoning else "off"
-        return CommandResult(True, f"Remove API reasoning: {status}")
+    Forms (the same convention as /thinking and /toolview):
+      /remove-api-reasoning on|off  - set it for this session
+      /remove-api-reasoning pin     - pin the CURRENT setting for this project
+      /remove-api-reasoning unpin   - remove the project pin
+      /remove-api-reasoning         - show status (value, pin, config default)
 
-    status = "on" if agent.remove_reasoning else "off"
-    return CommandResult(False, f"{_REMOVE_REASONING_USAGE}\n  Current: {status}")
+    This is the API-context switch, NOT the widget fold: /thinking folds what
+    is on screen, this decides what the model is sent on the next turn.
+    """
+    from agent13.config import get_config
+    from agent13.pins import (
+        get_pinned_remove_api_reasoning,
+        pin_remove_api_reasoning,
+        unpin_remove_api_reasoning,
+    )
+
+    args = args.strip().lower()
+
+    if args in ("on", "off"):
+        want = args == "on"
+        agent.remove_reasoning = want
+        detail = (
+            "Reasoning tokens will be stripped between turns to save context."
+            if want
+            else "Reasoning tokens will be preserved between turns."
+        )
+        return CommandResult(True, f"Remove API reasoning: {args}\n  {detail}")
+
+    if args == "pin":
+        pin_remove_api_reasoning(bool(agent.remove_reasoning))
+        state = "on" if agent.remove_reasoning else "off"
+        return CommandResult(
+            True,
+            f"Pinned '{state}' for this project - applies on startup here",
+        )
+
+    if args == "unpin":
+        if unpin_remove_api_reasoning():
+            return CommandResult(
+                True, "Removed the remove-api-reasoning pin for this project"
+            )
+        return CommandResult(False, "No remove-api-reasoning pin for this project")
+
+    if not args:
+        state = "on" if agent.remove_reasoning else "off"
+        pinned = get_pinned_remove_api_reasoning()
+        pinned_text = ("on" if pinned else "off") if pinned is not None else "no"
+        cfg_default = get_config().remove_reasoning
+        return CommandResult(
+            True,
+            "\n".join(
+                [
+                    f"Remove API reasoning: {state}",
+                    f"  Pinned for this project: {pinned_text}",
+                    f"  Config default: {'on' if cfg_default else 'off'}",
+                    "  [API context only - /thinking folds the widgets on screen]",
+                ]
+            ),
+        )
+
+    state = "on" if agent.remove_reasoning else "off"
+    return CommandResult(False, f"{_REMOVE_REASONING_USAGE}\n  Current: {state}")
+
+
+def execute_tool_calls_in_reasoning(agent, args: str) -> CommandResult:
+    """Execute /tool-calls-in-reasoning - what to do with tool calls in reasoning.
+
+    Forms (the same convention as /thinking and /remove-api-reasoning):
+      /tool-calls-in-reasoning off|notify|execute  - set it for this session
+      /tool-calls-in-reasoning pin                 - pin the CURRENT setting
+      /tool-calls-in-reasoning unpin               - remove the project pin
+      /tool-calls-in-reasoning                     - show status (value, pin, config)
+
+    This gates the heuristic that reads tool calls out of a model's reasoning
+    TEXT (the Qwen workaround). It defaults to "report" because the heuristic
+    can act on a tool the model only discussed - the misfire that prompted
+    this executed `command` with no arguments. "execute" restores the old
+    unconditional behaviour.
+    """
+    from agent13.config import TOOL_CALLS_IN_REASONING_MODES, get_config
+    from agent13.pins import (
+        get_pinned_tool_calls_in_reasoning,
+        pin_tool_calls_in_reasoning,
+        unpin_tool_calls_in_reasoning,
+    )
+
+    args = args.strip().lower()
+    mode = getattr(agent, "tool_calls_in_reasoning", "notify")
+
+    if args in TOOL_CALLS_IN_REASONING_MODES:
+        agent.tool_calls_in_reasoning = args
+        detail = {
+            "off": "Reasoning is not scanned for tool calls.",
+            "notify": "Tool calls in reasoning are reported, never executed.",
+            "execute": "Tool calls in reasoning are detected and executed.",
+        }[args]
+        return CommandResult(True, f"Tool calls in reasoning: {args}\n  {detail}")
+
+    if args == "pin":
+        pin_tool_calls_in_reasoning(mode)
+        return CommandResult(
+            True,
+            f"Pinned '{mode}' for this project - applies on startup here",
+        )
+
+    if args == "unpin":
+        if unpin_tool_calls_in_reasoning():
+            return CommandResult(
+                True, "Removed the tool-calls-in-reasoning pin for this project"
+            )
+        return CommandResult(False, "No tool-calls-in-reasoning pin for this project")
+
+    if not args:
+        pinned = get_pinned_tool_calls_in_reasoning()
+        cfg_default = get_config().tool_calls_in_reasoning
+        return CommandResult(
+            True,
+            "\n".join(
+                [
+                    f"Tool calls in reasoning: {mode}",
+                    f"  Pinned for this project: {pinned or 'no'}",
+                    f"  Config default: {cfg_default}",
+                    "  [execute runs tool calls the model wrote in its reasoning]",
+                ]
+            ),
+        )
+
+    return CommandResult(False, f"{_TOOL_CALLS_IN_REASONING_USAGE}\n  Current: {mode}")
 
 
 def execute_tool_response(agent, args: str) -> CommandResult:
@@ -979,9 +1662,7 @@ def execute_prompt(agent, args: str) -> CommandResult:
     name = args.strip()
     if not name:
         names = list(pm.prompts.keys())
-        lines = [
-            f"  {'*' if n == pm.active_prompt else ' '} {n}" for n in names
-        ]
+        lines = [f"  {'*' if n == pm.active_prompt else ' '} {n}" for n in names]
         return CommandResult(
             True,
             "Available prompts:\n" + "\n".join(lines),
@@ -1120,9 +1801,7 @@ def execute_skills(agent, args: str) -> CommandResult:
             lines.append(_entry(name, info))
 
     lines.append("")
-    lines.append(
-        "Invoke a skill to enable the tool - /skills on|off toggles the list"
-    )
+    lines.append("Invoke a skill to enable the tool - /skills on|off toggles the list")
     return CommandResult(True, "\n".join(lines))
 
 
@@ -1163,9 +1842,7 @@ def execute_snippet(agent, args: str) -> CommandResult:
             return CommandResult(True, "No snippets defined.")
         lines = ["Available snippets:"]
         for s in snippets:
-            collision = (
-                " (collision with built-in)" if s["collision"] else ""
-            )
+            collision = " (collision with built-in)" if s["collision"] else ""
             lines.append(f"  {s['name']}{collision}")
             lines.append(f"    {s['preview']}")
         return CommandResult(True, "\n".join(lines))
@@ -1244,9 +1921,7 @@ def execute_snippet(agent, args: str) -> CommandResult:
             True, f"Snippet '{name}':\n{snippet}", {"snippet_text": snippet}
         )
 
-    return CommandResult(
-        False, f"Unknown snippet command: {sub}\n\n{_SNIPPET_USAGE}"
-    )
+    return CommandResult(False, f"Unknown snippet command: {sub}\n\n{_SNIPPET_USAGE}")
 
 
 def execute_skill_invocation(
@@ -1362,7 +2037,9 @@ def execute_bell_command(agent, args: str) -> CommandResult:
     if len(args) >= 2 and args[0] in "\"'" and args[-1] == args[0]:
         args = args[1:-1].strip()
     if not args:
-        return CommandResult(False, "Usage: /bell-command <cmd>\n" + _BELL_COMMAND_HINTS)
+        return CommandResult(
+            False, "Usage: /bell-command <cmd>\n" + _BELL_COMMAND_HINTS
+        )
     if not bell.set_command(args):
         return CommandResult(
             False,
@@ -1565,8 +2242,7 @@ def execute_status(agent, args: str = "") -> CommandResult:
             start = datetime.fromisoformat(sd.session_started_at)
             age = format_duration(_time.time() - start.timestamp())
             lines.append(
-                f"  session started: {start.strftime('%Y-%m-%d %H:%M')} "
-                f"({age} ago)"
+                f"  session started: {start.strftime('%Y-%m-%d %H:%M')} ({age} ago)"
             )
         except (ValueError, OSError):
             pass
@@ -1591,9 +2267,7 @@ def execute_status(agent, args: str = "") -> CommandResult:
             try:
                 saved = datetime.fromisoformat(sd.resumed_saved_at)
                 ago = format_duration(_time.time() - saved.timestamp())
-                lines.append(
-                    f"  saved: {saved.strftime('%Y-%m-%d %H:%M')} ({ago} ago)"
-                )
+                lines.append(f"  saved: {saved.strftime('%Y-%m-%d %H:%M')} ({ago} ago)")
             except (ValueError, OSError):
                 pass
         prev_p = fmt_tokens(sd.resumed_prompt_tokens)
@@ -1662,7 +2336,9 @@ def execute_status(agent, args: str = "") -> CommandResult:
         else f"{sd.auto_context_threshold:,} tokens"
     )
     idle_save = (
-        "off" if sd.auto_save_idle_seconds <= 0 else f"{sd.auto_save_idle_seconds}s idle"
+        "off"
+        if sd.auto_save_idle_seconds <= 0
+        else f"{sd.auto_save_idle_seconds}s idle"
     )
     response_format = "json" if getattr(agent, "response_format", None) else "raw"
 
@@ -1750,8 +2426,7 @@ def execute_chain(agent, args: str) -> CommandResult:
             are one /skillname away if still needed.
     """
     no_skills = (
-        args.strip().lower().lstrip("-").replace("-", "").replace("_", "")
-        == "noskills"
+        args.strip().lower().lstrip("-").replace("-", "").replace("_", "") == "noskills"
     )
     if not no_skills:
         return _queued_turn("/chain", "chain", {}, "Chain restart queued")
@@ -1798,9 +2473,7 @@ def execute_journal(agent, args: str) -> CommandResult:
 
     if args == "off":
         agent.journal_mode = False
-        return CommandResult(
-            True, "Journal mode disabled", refresh_status=True
-        )
+        return CommandResult(True, "Journal mode disabled", refresh_status=True)
 
     if args == "last":
         return _queued_turn(
@@ -1929,14 +2602,12 @@ def execute_devel(agent, args: str) -> CommandResult:
         if args == "on":
             return CommandResult(
                 True,
-                "Devel mode enabled\n"
-                "Devel-group tools are now visible to the AI.",
+                "Devel mode enabled\nDevel-group tools are now visible to the AI.",
                 refresh_status=True,
             )
         return CommandResult(
             True,
-            "Devel mode disabled\n"
-            "Devel-group tools are now hidden from the AI.",
+            "Devel mode disabled\nDevel-group tools are now hidden from the AI.",
             refresh_status=True,
         )
 
@@ -2360,12 +3031,20 @@ def list_save_names() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# /reasoning and /toolview — widget folding (display only)
+# /thinking (was /reasoning) and /toolview — widget folding (display only)
 # ---------------------------------------------------------------------------
 
 _COLLAPSE_LABELS = {
-    "reasoning": "Reasoning widgets (Thoughts / Reflection)",
+    "reasoning": "Thinking widgets (Thoughts / Reflection)",
     "toolview": "Tool call / result widgets",
+}
+
+# The user-facing command name for each collapse kind. The kind key is also
+# the pins.toml section name (persisted storage - stays "reasoning"), while
+# the slash command for the thinking-widget fold is /thinking.
+_COLLAPSE_COMMAND = {
+    "reasoning": "thinking",
+    "toolview": "toolview",
 }
 
 
@@ -2390,7 +3069,7 @@ def _collapse_helpers(kind: str):
 def execute_collapse(
     kind: str, args: str, collapsed: bool, set_collapsed
 ) -> CommandResult:
-    """Execute /reasoning and /toolview — fold or expand a chat widget family.
+    """Execute /thinking and /toolview — fold or expand a chat widget family.
 
     Forms:
       /kind hide  - fold new widgets to a one-line header (session)
@@ -2398,6 +3077,10 @@ def execute_collapse(
       /kind pin   - pin the CURRENT setting for this project (startup default)
       /kind unpin - remove the project pin
       /kind       - show status (effective value, pin, config default)
+
+    The kind key ("reasoning") is internal - it is also the pins.toml section
+    name. The user-facing command for the thinking-widget fold is /thinking
+    (see _COLLAPSE_COMMAND).
 
     Args:
         kind: "reasoning" or "toolview".
@@ -2412,9 +3095,10 @@ def execute_collapse(
     Returns CommandResult with data['collapsed'] when the value changed.
     """
     label = _COLLAPSE_LABELS[kind]
+    command = _COLLAPSE_COMMAND[kind]
     get_pinned, pin, unpin = _collapse_helpers(kind)
     usage = (
-        f"Usage: /{kind} hide | show | pin | unpin\n"
+        f"Usage: /{command} hide | show | pin | unpin\n"
         f"  hide  - fold to a one-line header\n"
         f"  show  - expand\n"
         f"  pin   - keep the current setting for this project\n"
@@ -2450,9 +3134,7 @@ def execute_collapse(
         state = "collapsed" if collapsed else "expanded"
         pinned = get_pinned()
         pinned_text = (
-            ("collapsed" if pinned else "expanded")
-            if pinned is not None
-            else "no"
+            ("collapsed" if pinned else "expanded") if pinned is not None else "no"
         )
         cfg_default = getattr(get_config(), f"{kind}_collapsed", True)
         lines = [
@@ -2551,9 +3233,7 @@ class Command:
     description: str
     group: str = "Session"
     handler: Optional[Callable[[Any, str], CommandResult]] = None
-    completions: Optional[
-        Union[list[str], Callable[[Any, str, str], list[str]]]
-    ] = None
+    completions: Optional[Union[list[str], Callable[[Any, str, str], list[str]]]] = None
     detail: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
 
@@ -2567,6 +3247,16 @@ def _prefix_filter(options: list[str], partial: str) -> list[str]:
         return list(options)
     p = partial.lower()
     return [o for o in options if o.lower().startswith(p)]
+
+
+def _complete_tool_calls_in_reasoning(
+    agent, partial: str, full_text: str = ""
+) -> list[str]:
+    """The switch's three states, then pin/unpin (imported lazily, like every
+    other agent13 import in this module)."""
+    from agent13.config import TOOL_CALLS_IN_REASONING_MODES
+
+    return _prefix_filter([*TOOL_CALLS_IN_REASONING_MODES, "pin", "unpin"], partial)
 
 
 def _complete_model(agent, partial: str, full_text: str = "") -> list[str]:
@@ -2587,6 +3277,125 @@ def _complete_provider(agent, partial: str, full_text: str = "") -> list[str]:
         idx = int(partial) - 1
         return [providers[idx]] if 0 <= idx < len(providers) else []
     return _prefix_filter(providers, partial)
+
+
+def _complete_reasoning(agent, partial: str, full_text: str = "") -> list[str]:
+    """Two-level completions for /reasoning.
+
+    The completion machinery is span-based: partial is EVERYTHING after
+    "/reasoning " and the chosen match replaces that whole span. So the
+    second level must return "quick <value>" strings - returning bare
+    values would wipe the "quick" word the user already typed.
+
+    The quick value's options are the levels PLUS the variant suffixes the
+    CURRENT model exposes (":nothink"), so the model-variant method is
+    discoverable without reading the usage text.
+    """
+    from agent13.core import REASONING_EFFORT_LEVELS
+
+    levels = list(REASONING_EFFORT_LEVELS) + ["pin", "unpin"]
+    try:
+        variants = list(agent.model_variants())
+    except Exception:
+        variants = []
+    quick_values = levels + variants
+    if partial == "quick":
+        # The word is complete: bare "quick" (show status) is still a target,
+        # and tab again cycles into "quick <value>".
+        return ["quick"] + [f"quick {v}" for v in quick_values]
+    if partial.startswith("quick "):
+        rest = partial[len("quick") :].lstrip()
+        return [f"quick {v}" for v in _prefix_filter(quick_values, rest)]
+    return _prefix_filter(levels + ["quick"], partial)
+
+
+_MCP_VERBS = (
+    "configure",
+    "on",
+    "off",
+    "reset",
+    "connect",
+    "disconnect",
+    "reload",
+)
+# The verbs whose next word is a SERVER NAME.
+_MCP_SERVER_VERBS = ("on", "off", "reset")
+
+_TOOLS_VERBS = ("configure", "on", "off", "reset")
+# The verbs whose next word is a TOOL NAME.
+_TOOLS_NAME_VERBS = ("on", "off", "reset")
+
+
+def _mcp_server_names() -> list[str]:
+    """The configured MCP server names, sorted. Empty when unreadable."""
+    from agent13.config import get_config
+
+    try:
+        return sorted(s.name for s in get_config().mcp_servers)
+    except Exception:
+        return []
+
+
+def _complete_mcp(agent, partial: str, full_text: str = "") -> list[str]:
+    """Two-level completions for /mcp: the verbs, then the server names.
+
+    Span-based, exactly like /reasoning: ``partial`` is EVERYTHING after
+    ``/mcp `` and the chosen match replaces that whole span, so the second
+    level must return ``"on windows"`` - a bare ``"windows"`` would wipe the
+    ``on`` the user had already typed.
+
+    The names come from the config, which is why this is a callable rather
+    than the static list it used to be.
+    """
+    for verb in _MCP_SERVER_VERBS:
+        if partial == verb or partial.startswith(verb + " "):
+            rest = partial[len(verb) :].lstrip()
+            return [
+                f"{verb} {name}"
+                for name in _prefix_filter(_mcp_server_names(), rest)
+            ]
+    return _prefix_filter(list(_MCP_VERBS), partial)
+
+
+def _tool_name_matches(name: str, partial: str) -> bool:
+    """Does this tool name match what the user has typed so far?
+
+    A built-in matches on its own prefix. An MCP tool ALSO matches on the part
+    after the scheme: ``mcp://`` is punctuation nobody thinks to type, so
+    ``web`` has to find ``mcp://web_research/web_search``. This is only the
+    FILTER - the completion still inserts the whole name, span-style.
+    """
+    if not partial:
+        return True
+    p = partial.lower()
+    if name.lower().startswith(p):
+        return True
+    if name.startswith("mcp://"):
+        return name[len("mcp://") :].lower().startswith(p)
+    return False
+
+
+def _complete_tools(agent, partial: str, full_text: str = "") -> list[str]:
+    """Two-level completions for /tools: the verbs, then the tool names.
+
+    Span-based, exactly like /mcp: ``partial`` is EVERYTHING after ``/tools ``
+    and the chosen match replaces that whole span, so the second level must
+    return ``"off command"`` - a bare ``"command"`` would wipe the ``off`` the
+    user had already typed.
+
+    The names are every PINNABLE tool: the built-ins, the connected MCP
+    servers' tools, and anything already pinned (so a pin whose tool has gone
+    can still be cleared).
+    """
+    for verb in _TOOLS_NAME_VERBS:
+        if partial == verb or partial.startswith(verb + " "):
+            rest = partial[len(verb) :].lstrip()
+            return [
+                f"{verb} {name}"
+                for name in _pinnable_tool_names(agent)
+                if _tool_name_matches(name, rest)
+            ]
+    return _prefix_filter(list(_TOOLS_VERBS), partial)
 
 
 def _complete_save(agent, partial: str, full_text: str = "") -> list[str]:
@@ -2938,8 +3747,22 @@ _COMMAND_LIST = (
         "remove-api-reasoning",
         "Strip reasoning tokens between turns (API context)",
         "Config",
-        completions=["on", "off"],
+        completions=["on", "off", "pin", "unpin"],
         handler=execute_remove_api_reasoning,
+    ),
+    Command(
+        "tool-calls-in-reasoning",
+        "Tool calls the model writes in its reasoning: off, notify or execute",
+        "Config",
+        completions=_complete_tool_calls_in_reasoning,
+        handler=execute_tool_calls_in_reasoning,
+    ),
+    Command(
+        "reasoning",
+        "Set the back-end reasoning effort (request parameter)",
+        "Config",
+        completions=_complete_reasoning,
+        handler=execute_reasoning_effort,
     ),
     Command(
         "tool-response",
@@ -2956,13 +3779,24 @@ _COMMAND_LIST = (
         detail=("Usage: /cwd [path]   (prefix @ for path completion)",),
     ),
     # -- Tools --------------------------------------------------------------
-    Command("tools", "Show tool usage statistics", "Tools", handler=execute_tools),
+    Command(
+        "tools",
+        "Tool usage statistics; pin tools per project",
+        "Tools",
+        handler=execute_tools,
+        completions=_complete_tools,
+        detail=(
+            "/tools configure      choose this project's tools (TUI panel)",
+            "/tools on|off <name>  pin a tool on/off for this project",
+            "/tools reset <name>   clear the pin",
+        ),
+    ),
     Command(
         "mcp",
         "List/manage MCP servers",
         "Tools",
         handler=execute_mcp,
-        completions=["connect", "disconnect", "reload"],
+        completions=_complete_mcp,
     ),
     Command(
         "snippet",
@@ -2996,9 +3830,11 @@ _COMMAND_LIST = (
             "/rebuild N  rebuild showing the last N turns",
         ),
     ),
-    Command("pretty", "Toggle markdown rendering", "Display", completions=["on", "off"]),
     Command(
-        "reasoning",
+        "pretty", "Toggle markdown rendering", "Display", completions=["on", "off"]
+    ),
+    Command(
+        "thinking",
         "Fold the Thoughts/Reflection widgets",
         "Display",
         completions=["hide", "show", "pin", "unpin"],
@@ -3027,7 +3863,9 @@ _COMMAND_LIST = (
         "Check for updates and apply",
         "Updates",
         completions=["--copy"],
-        detail=("Usage: /upgrade [--copy]   (--copy puts the command on the clipboard)",),
+        detail=(
+            "Usage: /upgrade [--copy]   (--copy puts the command on the clipboard)",
+        ),
     ),
 )
 
@@ -3077,11 +3915,7 @@ def unimplemented(local_names) -> list[str]:
     front-end covers the whole catalogue.
     """
     local = set(local_names)
-    return [
-        c.name
-        for c in _COMMAND_LIST
-        if c.handler is None and c.name not in local
-    ]
+    return [c.name for c in _COMMAND_LIST if c.handler is None and c.name not in local]
 
 
 def complete_param(name: str, agent, partial: str, full_text: str = "") -> list[str]:

@@ -102,7 +102,7 @@ def make_agent(tmp_path, truth_text=TRUTH, journal_text=""):
 def stub_turn(agent, truth_path, journal_path, new_truth=None, entry=None):
     """Replace the wrap-up turn with a recorder that rewrites the records."""
 
-    async def fake(_polite_acquired=False):
+    async def fake(_polite_acquired=False, **kwargs):
         if new_truth is not None:
             truth_path.write_text(new_truth, encoding="utf-8")
         if entry is not None:

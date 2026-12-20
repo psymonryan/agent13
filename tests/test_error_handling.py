@@ -198,9 +198,9 @@ class TestAgentErrorHandling:
         from openai import AsyncOpenAI, APIConnectionError
         import httpx
 
-        from agent13 import core as core_mod
+        from agent13 import turn as turn_mod
 
-        monkeypatch.setattr(core_mod, "_API_RETRY_BACKOFF", (0, 0, 0))
+        monkeypatch.setattr(turn_mod, "_API_RETRY_BACKOFF", (0, 0, 0))
 
         client = MagicMock(spec=AsyncOpenAI)
         client.chat = MagicMock()

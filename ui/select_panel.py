@@ -143,7 +143,7 @@ class SelectionPanel(Static):
     DEFAULT_CSS = """
     SelectionPanel {
         height: auto;
-        max-height: 14;
+        max-height: 16;
         overflow-y: auto;
         border: solid cyan;
         background: #0d0d0d;
@@ -166,6 +166,9 @@ class SelectionPanel(Static):
         hint: str | None = None,
         allow_text: bool = True,
         note: str | None = None,
+        initial: int | None = None,
+        ticked: list[int] | None = None,
+        recommend_text: str | None = None,
     ) -> None:
         super().__init__()
         assert mode in ("single", "multi"), f"unknown mode: {mode}"
@@ -176,6 +179,19 @@ class SelectionPanel(Static):
         self.cursor = 0
         self.text = ""
         self._window_start = 0
+        # The recommendation: PLAIN text, escaped on the way in - it comes
+        # from a model, and a "[bold]" in a label must not paint the panel.
+        # Rendered as a CHROME line (never windowed away) above the hint.
+        self.recommend_text = (
+            recommend_text.replace("[", "\\[") if recommend_text else None
+        )
+        if initial is not None:
+            # The cursor's pre-landed row (the ask-user tool parks it on the
+            # recommended option); clamped into the navigation domain.
+            self.cursor = max(0, min(int(initial), self.row_count - 1))
+        for i in ticked or []:
+            if 0 <= i < len(self.options):
+                self.options[i].selected = True
         if hint is not None:
             self.hint = hint
         else:
@@ -238,14 +254,20 @@ class SelectionPanel(Static):
         if width is None:
             width = self.content_size.width or self.size.width
         if not width:
-            return self.CHROME_LINES
+            return self.CHROME_LINES + (1 if self.recommend_text else 0)
         prompt = self.prompt
         if total:
             prompt = f"{prompt} ({total}-{total} of {total})"
         console = _measure_console(width)
+        recommend = (
+            _lines_for(self.recommend_text, width, console)
+            if self.recommend_text
+            else 0
+        )
         return (
             2
             + _lines_for(prompt, width, console)
+            + recommend
             + _lines_for(self.hint, width, console)
         )
 
@@ -264,11 +286,20 @@ class SelectionPanel(Static):
             heights += [1] * (total - len(heights))
         return heights[:total]
 
+    def _cue_line_count(self, width: int, total: int) -> int:
+        """How many lines the bottom cue paints at this width - measured with
+        the WORST-CASE count (total), because the exact number is only known
+        after windowing, and the reservation must not under-allow."""
+        if not width:
+            return 1
+        return _lines_for(f"\u25be {total} more below (\u2193)", width)
+
     def window(
         self,
         total: int,
         viewport: int | None = None,
         width: int | None = None,
+        cue: bool = False,
     ) -> tuple[int, int]:
         """The slice of rows to render, always containing the cursor.
 
@@ -298,6 +329,12 @@ class SelectionPanel(Static):
             return 0, total  # not laid out yet: render everything, window later
         width = self.content_size.width if width is None else width
         budget = max(1, height - self.chrome_lines(width, total))
+        if cue:
+            # The bottom cue needs its own line; reserving it HERE (and only
+            # on the second pass, once we know the list windows) is what keeps
+            # the cue from ever being clipped - the budget it computes against
+            # already includes it.
+            budget = max(1, budget - self._cue_line_count(width, total))
         heights = self.row_heights(width, total)
         if sum(heights) <= budget:
             self._window_start = 0
@@ -339,6 +376,16 @@ class SelectionPanel(Static):
     def type_char(self, ch: str) -> None:
         if self.on_other:
             self.text += ch
+            if self.mode == "single":
+                # Single-select Other means "none of the above - my text":
+                # the radio clears so the panel SHOWS what will be sent.
+                # The pre-ticked recommendation is a nudge, not a commitment
+                # (the user's report, 2026-12-18: they could not express
+                # "Other" because space takes input, so the pre-tick rode
+                # along with the typed text). Space on a choice re-ticks.
+                # Multi keeps ticks + text - the 2026-11-29 pin.
+                for o in self.options:
+                    o.selected = False
 
     def backspace(self) -> None:
         if self.on_other:
@@ -364,6 +411,16 @@ class SelectionPanel(Static):
     # ── keys ─────────────────────────────────────────────────────────────
     def on_key(self, event) -> None:
         key = event.key
+        if self.on_other and key in ("j", "k"):
+            # While the cursor is in Other, j and k are TEXT: the vim
+            # bindings below are for navigation, and a cursor in the text
+            # field means typing (the user's report, 2026-12-18 - "jak"
+            # navigated instead of typing).
+            if event.character:
+                self.type_char(event.character)
+                event.stop()
+                self.refresh()
+            return
         if key in ("up", "k"):
             self.move(-1)
         elif key in ("down", "j"):
@@ -387,6 +444,14 @@ class SelectionPanel(Static):
     def render(self) -> str:
         rows = self._rows()
         start, end = self.window(len(rows))
+        cue = ""
+        if end < len(rows):
+            # The list windows: reserve the cue's line and re-window so the
+            # cue is painted, never clipped (two passes - the reservation
+            # depends on whether windowing happens at all).
+            start, end = self.window(len(rows), cue=True)
+            if end < len(rows):
+                cue = f"[dim]\u25be {len(rows) - end} more below (\u2193)[/dim]"
         head = f"[bold]{self.prompt}[/bold]"
         if start or end < len(rows):
             # Say that there is more: the window is silent otherwise, and a
@@ -394,7 +459,15 @@ class SelectionPanel(Static):
             head += f" [dim]({start + 1}-{end} of {len(rows)})[/dim]"
         lines = [head, ""]
         lines += rows[start:end]
-        lines += ["", f"[dim]{self.hint}[/dim]"]
+        if cue:
+            lines.append(cue)
+        lines += [""]
+        if self.recommend_text:
+            # Always painted, never windowed: the recommendation is the one
+            # row that must survive a long list (a marker on a row can sit
+            # outside the visible slice).
+            lines.append(f"[cyan]{self.recommend_text}[/cyan]")
+        lines.append(f"[dim]{self.hint}[/dim]")
         return "\n".join(lines)
 
     def _rows(self) -> list[str]:

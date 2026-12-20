@@ -30,7 +30,7 @@ def _arg_error(message: str) -> dict:
     }
 
 
-@tool(is_async=True)
+@tool(is_async=True, required=["command"])
 async def command(
     command: Optional[str] = None,
     timeout: Optional[float] = None,

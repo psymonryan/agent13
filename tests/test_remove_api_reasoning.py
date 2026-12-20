@@ -23,12 +23,17 @@ from agent13.pins import (
 
 @pytest.fixture(autouse=True)
 def isolated_config(tmp_path, monkeypatch):
-    """Isolate the pins file and config dir, and drop the config cache.
+    """Isolate the pins file, the config dir and the project dir.
 
     The status path reads the REAL pins file and the cached config, so a
     project pin or a previously-loaded config would leak into the assertions.
+    Pins live in the project's own ``.agent13/pins.toml``, so the cwd must be
+    a temp dir as well or a pin written here would land in the repo.
     """
     monkeypatch.setenv("AGENT13_CONFIG_DIR", str(tmp_path / "config"))
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    monkeypatch.chdir(project_dir)
     reset_config()
     yield
     reset_config()

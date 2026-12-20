@@ -111,12 +111,16 @@ class TestPinsStorage:
             "tui_launch": "on",
         }
 
-    def test_written_as_a_nested_table(self, isolated):
-        """Hand-editable: a nested table, not a one-line inline table."""
+    def test_written_as_a_flat_table(self, isolated):
+        """Hand-editable: one ``name = "state"`` line per pinned tool.
+
+        The project's own file has no path key, so ``[tools]`` is a flat table
+        rather than the central store's ``[tools."/abs/path"]`` nesting.
+        """
         pins.set_tool_pin("command", "off", isolated)
-        text = Path(pins._get_pins_file()).read_text()
-        assert "[tools." in text
-        assert '"command" = "off"' in text
+        text = pins.local_pins_file(isolated).read_text()
+        assert "[tools]" in text
+        assert 'command = "off"' in text
 
     def test_the_mcp_and_tools_sections_coexist(self, isolated):
         pins.set_mcp_pin("windows", "off", isolated)
@@ -134,7 +138,7 @@ class TestPinsStorage:
         pins.set_tool_pin("command", "off", isolated)
         pins.remove_tool_pin("command", isolated)
         assert pins.get_tool_pins(isolated) == {}
-        assert "[tools." not in Path(pins._get_pins_file()).read_text()
+        assert "[tools]" not in pins.local_pins_file(isolated).read_text()
 
     def test_remove_returns_false_when_there_is_no_pin(self, isolated):
         assert pins.remove_tool_pin("command", isolated) is False

@@ -65,12 +65,16 @@ class TestPinsStorage:
         pins.set_mcp_pin("filesystem", "on", isolated)
         assert pins.get_mcp_pins(isolated) == {"windows": "off", "filesystem": "on"}
 
-    def test_written_as_a_nested_table(self, isolated):
-        """Hand-editable: a nested table, not a one-line inline table."""
+    def test_written_as_a_flat_table(self, isolated):
+        """Hand-editable: one ``name = "state"`` line per pinned server.
+
+        The project's own file has no path key, so ``[mcp]`` is a flat table
+        rather than the central store's ``[mcp."/abs/path"]`` nesting.
+        """
         pins.set_mcp_pin("windows", "off", isolated)
-        text = (Path(pins._get_pins_file())).read_text()
-        assert "[mcp." in text
-        assert '"windows" = "off"' in text
+        text = pins.local_pins_file(isolated).read_text()
+        assert "[mcp]" in text
+        assert 'windows = "off"' in text
 
     def test_coexists_with_scalar_sections(self, isolated):
         pins.set_pinned(pins.SECTION_DEVEL, True, isolated)
@@ -90,7 +94,7 @@ class TestPinsStorage:
         assert pins.get_mcp_pins(isolated) == {}
         # The TABLE is gone, not merely empty. Match the table header, not the
         # bare word: the file's own comment names /mcp.
-        assert "[mcp." not in (Path(pins._get_pins_file())).read_text()
+        assert "[mcp]" not in pins.local_pins_file(isolated).read_text()
 
     def test_remove_returns_false_when_there_is_no_pin(self, isolated):
         assert pins.remove_mcp_pin("windows", isolated) is False

@@ -480,6 +480,15 @@ class TestAgent:
 class TestToolStats:
     """Tests for ToolStats class."""
 
+    # Exactly what tools/command.py returns for a call with NO arguments -
+    # the shape a provider produces when it drops a tool call's parameters
+    # (the Qwen4 report), and the shape the stats used to score as a success.
+    NO_ARGUMENT_COMMAND = (
+        '{"success": false, "exit_code": -1, "stdout": "",'
+        ' "stderr": "Missing required argument: command", "truncated": false,'
+        ' "timed_out": false, "status": "error", "output_encoding": "utf-8"}'
+    )
+
     def test_initial_state(self):
         """ToolStats starts empty."""
         from agent13.core import ToolStats
@@ -556,6 +565,75 @@ class TestToolStats:
         assert stats.calls["read_file"] == 1
         assert stats.calls["command"] == 2
         assert stats.successes["command"] == 1
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            # The command/sandbox/remote-job shape: the result dict says
+            # success: False - there is no `error` key at all.
+            '{"success": false, "exit_code": 1, "status": "completed"}',
+            '{"success": false, "exit_code": -1, "status": "error"}',
+            '{"success": false, "exit_code": -1, "status": "timeout"}',
+            '{"success": false, "status": "poll_failed"}',
+            # The file/mindmap/MCP shape.
+            '{"error": "File not found"}',
+        ],
+    )
+    def test_every_failure_shape_counts(self, result):
+        """Both shapes in use must count as failures.
+
+        Checking only for an `error` key scored every `command` failure as a
+        success - a non-zero exit, a timeout, and a call that arrived with no
+        arguments at all.
+        """
+        from agent13.core import ToolStats
+
+        stats = ToolStats()
+        stats.record("command", {}, result)
+        assert stats.calls["command"] == 1
+        assert stats.total_successes == 0
+        assert "command" not in stats.successes
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            '{"success": true, "exit_code": 0, "stdout": "hi"}',
+            '{"content": "hello"}',
+            '{"success": true, "message": "ok"}',
+            "not json at all",
+            '["a", "list"]',
+        ],
+    )
+    def test_every_success_shape_counts(self, result):
+        """A clean dict, a dict with neither marker, and a non-JSON string."""
+        from agent13.core import ToolStats
+
+        stats = ToolStats()
+        stats.record("command", {}, result)
+        assert stats.successes["command"] == 1
+
+    def test_a_call_with_no_arguments_is_a_failure(self):
+        """The Qwen4 shape, end to end through record()."""
+        from agent13.core import ToolStats
+
+        stats = ToolStats()
+        stats.record("command", {}, self.NO_ARGUMENT_COMMAND)
+        assert stats.calls == {"command": 1}
+        assert stats.successes == {}
+
+    def test_a_call_with_no_arguments_is_its_own_combo(self):
+        """The empty combo is the gauge: `command` called with nothing at all.
+
+        Its key is "" (no non-None argument names), so /tools labels it
+        "(no arguments)" rather than printing a blank.
+        """
+        from agent13.core import ToolStats
+
+        stats = ToolStats()
+        stats.record("command", {}, self.NO_ARGUMENT_COMMAND)
+        stats.record("command", {"command": "ls"}, '{"success": true}')
+        assert stats.param_combos["command"] == {"": 1, "command": 1}
+        assert stats.param_combo_successes["command"] == {"command": 1}
 
     def test_reset(self):
         """Reset clears all statistics."""

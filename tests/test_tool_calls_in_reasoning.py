@@ -32,6 +32,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent13 import core as core_mod
+from agent13 import turn as turn_mod
 from agent13.commands import (
     COMMANDS,
     _complete_tool_calls_in_reasoning,
@@ -255,7 +256,7 @@ class TestAnUnknownValueIsSafe:
         execute, so the gate must ask for "execute" positively."""
         import inspect
 
-        src = inspect.getsource(core_mod.Agent._llm_turn)
+        src = inspect.getsource(turn_mod.Turn._run_reasoning_tool_calls)
         assert 'executing = mode == "execute"' in src
         assert 'scanning = mode in ("notify", "execute")' in src
 
@@ -365,13 +366,15 @@ class TestTheCommandPins:
     def test_the_pin_is_written_to_its_own_section(self, pins_env):
         import tomllib
 
-        from agent13.config_paths import get_config_dir
+        from agent13.pins import local_pins_file
 
         pin_tool_calls_in_reasoning("execute")
         data = tomllib.loads(
-            (get_config_dir() / "pins.toml").read_text(encoding="utf-8")
+            local_pins_file(pins_env).read_text(encoding="utf-8")
         )
-        assert data["tool_calls_in_reasoning"][str(pins_env.resolve())] == "execute"
+        # The project's own file has no path key: the value sits under the
+        # section's semantic key.
+        assert data["tool_calls_in_reasoning"]["mode"] == "execute"
 
 
 # --------------------------------------------------------------------------

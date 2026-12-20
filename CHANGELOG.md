@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-20
+
+### Added
+
+- **Ask-the-user tool** - The agent can ask you a question with a selection panel. The panel shows the question, the choices, and the recommended choice. Use the arrow keys to move, Space to tick a choice, and Enter to answer. There are "Other" and "Cancel" rows.
+- **Project-local pins** - Tool and MCP pins are saved in `<project>/.agent13/pins.toml`. They are migrated from the central file at startup. Renaming the project folder no longer loses the pins.
+
+### Fixed
+
+- A failed tool call now counts as a failure in the `/tools` stats.
+- If a model response breaks during a tool call and nothing was delivered, agent13 retries once. If the retry fails, the turn parks.
+- Stream-captured command output now shows the complete output. The truncation marker now reports accurate totals.
+
+### Changed
+
+- The status bar shows a grind countdown (`grn:`) instead of the task duration (`dur:`).
+
 ## [0.7.1] - 2026-12-09
 
 ### Added

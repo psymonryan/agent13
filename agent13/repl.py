@@ -33,6 +33,7 @@ from agent13 import (
     get_config,
 )
 from ui.display import RichDisplay
+from tools import ask_user as ask_user_tool
 from agent13.timing import TokenTimingTracker
 from agent13.core import DEFAULT_QUICK_VALUE
 from agent13.pins import get_tool_pins
@@ -401,6 +402,20 @@ async def run_repl(
         report_and_compact_prompt=report_and_compact_prompt,
     )
 
+    # The ask-user tool's REPL fallback: there is no panel here, and the REPL
+    # loop OWNS stdin during a turn - a second reader from inside a tool call
+    # would race the loop's own. So PRESENT the numbered list and let the tool
+    # tell the model to ask in chat; the user's reply arrives as their next
+    # message like any other.
+    async def _ask_user_bridge(request):
+        # The bell says "the agent is waiting for YOU" - the same semantic as
+        # the /pause bell (rings regardless of threshold, respects /bell off).
+        bell.on_paused()
+        output_ctrl.write(ask_user_tool.render_presentation(request) + "\n")
+        return ask_user_tool.PRESENTED
+
+    ask_user_tool.set_bridge(_ask_user_bridge)
+
     # Store available models on agent
     agent.available_models = model_names or []
     # Provider name for /status - the agent owns it so /provider can change it
@@ -518,7 +533,7 @@ async def run_repl(
         if event.event != AgentEvent.STATUS_CHANGE or shutting_down:
             return
         nonlocal _processing_start_time
-        status = event.data.get("status", "")
+        status = event.field("status", "")
         if status == "paused":
             output_ctrl.write("[paused]\n")
             bell.on_paused()
@@ -593,8 +608,8 @@ async def run_repl(
     async def on_notification(event):
         if event.event != AgentEvent.NOTIFICATION or shutting_down:
             return
-        message = event.data.get("message", "")
-        level = event.data.get("level", "info")
+        message = event.field("message", "")
+        level = event.field("level", "info")
         color = {"warning": "yellow", "error": "red"}.get(level, "bright_blue")
         output_ctrl.write(f"[{color}]{message}[/]\n")
 
@@ -602,8 +617,8 @@ async def run_repl(
     async def on_degenerate_nudge(event):
         if event.event != AgentEvent.DEGENERATE_NUDGE or shutting_down:
             return
-        message = event.data.get("message", "")
-        level = event.data.get("level", "info")
+        message = event.field("message", "")
+        level = event.field("level", "info")
         color = "yellow" if level == "warning" else "bright_blue"
         output_ctrl.write(f"[{color}]{message}[/]\n")
 
@@ -611,9 +626,9 @@ async def run_repl(
     async def on_tool_call(event):
         if event.event != AgentEvent.TOOL_CALL or shutting_down:
             return
-        name = event.data.get("name", "")
-        arguments = event.data.get("arguments", {})
-        seq = event.data.get("seq")
+        name = event.field("name", "")
+        arguments = event.field("arguments", {})
+        seq = event.field("seq")
         # Folded: the gear line below is the only line for the call, so drop
         # the redundant [tool: name] progress marker. Expanded keeps it, as a
         # sibling of [processing].
@@ -625,8 +640,8 @@ async def run_repl(
     async def on_tool_result(event):
         if event.event != AgentEvent.TOOL_RESULT or shutting_down:
             return
-        result = event.data.get("result", "")
-        seq = event.data.get("seq")
+        result = event.field("result", "")
+        seq = event.field("seq")
         display.show_tool_result(result, seq)
 
     @agent.on_event
@@ -652,9 +667,9 @@ async def run_repl(
     async def on_context_loaded(event):
         if event.event != AgentEvent.CONTEXT_LOADED or shutting_down:
             return
-        success = event.data.get("success", False)
-        message = event.data.get("message", "")
-        incomplete = event.data.get("incomplete", False)
+        success = event.field("success", False)
+        message = event.field("message", "")
+        incomplete = event.field("incomplete", False)
 
         def _show() -> None:
             if success:
@@ -678,15 +693,15 @@ async def run_repl(
         # is usually sitting at the prompt, so print above it and redraw -
         # the same dance the turn-complete line does. Mid-turn the output is
         # already streaming, so just write.
-        count = event.data.get("count", 0)
+        count = event.field("count", 0)
         _print_above_prompt(lambda: print(f"  Cleared {count} messages"))
 
     @agent.on_event
     async def on_journal_result(event):
         if event.event != AgentEvent.JOURNAL_RESULT or shutting_down:
             return
-        success = event.data.get("success", False)
-        message = event.data.get("message", "")
+        success = event.field("success", False)
+        message = event.field("message", "")
         if success:
             print(f"\n  {message}")
         else:
@@ -696,8 +711,8 @@ async def run_repl(
     async def on_journal_compact(event):
         if event.event != AgentEvent.JOURNAL_COMPACT or shutting_down:
             return
-        summary = event.data.get("summary", "")
-        words = event.data.get("word_count", 0)
+        summary = event.field("summary", "")
+        words = event.field("word_count", 0)
         print(f"\n  [Journal] {summary}")
         print(f"  ({words} words)")
 
@@ -887,7 +902,7 @@ async def run_repl(
                         print(f"  {line}" if line else "")
                     # /provider leaves the async tail to the front-end: fetch
                     # the new provider's models and show them.
-                    base_url = shared.data.get("base_url")
+                    base_url = shared.field("base_url")
                     if base_url:
                         try:
                             models = await fetch_models(agent.client)
@@ -899,31 +914,31 @@ async def run_repl(
                             print(f"  Warning: Could not fetch models: {e}")
                     # /retry leaves its tail here too: the REPL re-queues the
                     # text at once, where the TUI loads it into the input.
-                    user_text = shared.data.get("user_text")
+                    user_text = shared.field("user_text")
                     if user_text is not None:
                         await agent.add_message(user_text)
                     # /wrapup, /chain, /journal last|all queue an agent turn
                     # the same way. Track the turn start so the idle handler
                     # prints "[complete]" and re-shows the prompt.
-                    agent_message = shared.data.get("agent_message")
+                    agent_message = shared.field("agent_message")
                     if agent_message:
                         text, kind, data = agent_message
                         _processing_start_time = time.time()
                         await agent.add_message(text, kind=kind, data=data)
                     # /mcp connect|disconnect|reload: the action is async.
-                    mcp_action = shared.data.get("mcp_action")
+                    mcp_action = shared.field("mcp_action")
                     if mcp_action:
                         _ok, mcp_message = await run_mcp_action(agent, mcp_action)
                         print(f"  {mcp_message}")
                     # /new_session: always deferred through the queue. The
                     # confirmation comes from the MESSAGES_CLEARED handler
                     # below, so the wording matches the TUI's.
-                    clear_mode = shared.data.get("clear_mode")
+                    clear_mode = shared.field("clear_mode")
                     if clear_mode:
                         await agent.request_clear(mode=clear_mode)
                     # /load: deferred through the queue; on_context_loaded
                     # prints the result and re-displays the loaded messages.
-                    load_path = shared.data.get("load_path")
+                    load_path = shared.field("load_path")
                     if load_path:
                         await agent.request_load(load_path)
                     user_input = await loop.run_in_executor(None, read_with_prompt)
@@ -1112,7 +1127,7 @@ async def run_repl(
                     skill_result = execute_skill_invocation(agent, cmd_name, cmd_args)
                     if skill_result is not None:
                         print(f"  {skill_result.message}")
-                        agent_message = skill_result.data.get("agent_message")
+                        agent_message = skill_result.field("agent_message")
                         if agent_message:
                             text, kind, data = agent_message
                             _processing_start_time = time.time()

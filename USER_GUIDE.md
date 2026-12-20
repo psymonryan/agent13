@@ -103,7 +103,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Install the latest release:
 
 ```bash
-uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.1/agent13-0.7.1-py3-none-any.whl
+uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.2/agent13-0.7.2-py3-none-any.whl
 ```
 
 ### Uninstall Agent13
@@ -348,7 +348,8 @@ The bar at the bottom of the TUI shows live session state. The left side carries
 
 | Field        | Meaning                                                                                                                                      |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dur: M:SS`  | Elapsed session time (last turn's duration when idle)                                                                                        |
+| `dur: H:MM`  | Time on the current task - it survives the wrap-up and chain restarts, excludes paused time, and freezes at idle so the finished task's total stays on screen |
+| `grn: -H:MM` | Time LEFT in the `/grind` window. It REPLACES `dur:` while a window is armed (`grn: -0:43` = 43 minutes to go); `dur:` returns when it closes |
 | `Ctx: N`     | Context size in tokens (`~` prefix = estimate; an exact grounded value shows without it)                                                     |
 | `trn: A:B:C` | Auto-context chain budget : restarts used this turn : user turns in history. Hidden in a brand-new session; the budget persists across saves |
 | `mcp: on`    | MCP servers connected                                                                                                                        |
@@ -429,7 +430,7 @@ down: a tool can be switched off for this project without editing
 opens a panel with one row per tool; tick the ones this project should have and
 press Enter. `/tools <tab>` lists the verbs and `/tools on <tab>` (or
 `off`/`reset`) lists the tool names. Pins are EXACT tool names - no patterns -
-and live in `~/.agent13/pins.toml` (`[tools]`).
+and live in the project's own `.agent13/pins.toml` (`[tools]`).
 
 The rows are the built-in tools AND the tools of the MCP servers that are
 currently **connected** - a server's tools are only known once it connects.
@@ -469,7 +470,7 @@ configured servers with their state; tick the ones this project should use and
 press Enter. The command forms do the same without the panel. Both tab-complete:
 `/mcp <tab>` lists the verbs, and `/mcp on <tab>` (or `off`/`reset`) lists your
 configured server names. A pin is stored
-per project in `~/.agent13/pins.toml` (`[mcp]`), and the listing always names
+per project in the project's own `.agent13/pins.toml` (`[mcp]`), and the listing always names
 its source - `on (default)`, `off (global)`, `off (pinned)` - so "off" is
 never ambiguous.
 
@@ -686,8 +687,8 @@ Precedence, highest first: `--reasoning` / `--toolview` flag > per-project pin >
 - **Batch (`-p`) and pipe (`--io-format json`) modes ignore these settings** - batch output is the product, pipe mode emits machine JSON.
 - Changing a setting never re-renders widgets already in the chat. `/rebuild`, `/load` and `/new_session` mount widgets afresh, so they follow the current setting.
 
-Pins live in `~/.agent13/pins.toml` (one section per setting, keyed by resolved
-absolute project path) - the same store `/sandbox pin` and `/devel pin` use.
+Pins live in the project's own `.agent13/pins.toml` (one section per setting) -
+the same store `/sandbox pin` and `/devel pin` use.
 
 | Command                    | Effect                                                   |
 | -------------------------- | -------------------------------------------------------- |
@@ -717,8 +718,8 @@ Precedence, highest first: `--remove-api-reasoning` flag > per-project pin >
 | `/remove-api-reasoning pin` / `unpin` | keep the current setting for this project / drop the pin |
 | `/remove-api-reasoning`               | status: value, pin, config default                       |
 
-Pins live in the same `~/.agent13/pins.toml` store as the display settings, and
-`/status` shows the effective value.
+Pins live in the same project-local `.agent13/pins.toml` store as the display
+settings, and `/status` shows the effective value.
 
 ### Tool Calls in Reasoning
 
@@ -983,13 +984,20 @@ project by default). An explicit CLI flag always overrides a pin.
 /devel unpin     remove the pin
 ```
 
-Pins are stored in `~/.agent13/pins.toml`, one section per pin type
-(`[sandbox]`, `[devel]`), keyed by the absolute project path. `/sandbox` and
-`/devel` (no arguments) show whether a pin exists: `Pinned: yes` means the
-*current* value shown in the same status output is pinned and will be
-restored on startup in this directory. With no sandbox pin, the config default
-(`permissive-open` unless configured otherwise) applies; with no devel pin,
-devel mode is off.
+Pins are stored in the project's own `.agent13/pins.toml`, one section per pin
+type (`[sandbox]`, `[devel]`, `[thinking]`, ...). Keeping them inside the
+project means they travel with it: renaming or moving the folder no longer
+loses them. `/sandbox` and `/devel` (no arguments) show whether a pin exists:
+`Pinned: yes` means the *current* value shown in the same status output is
+pinned and will be restored on startup in this directory. With no sandbox pin,
+the config default (`permissive-open` unless configured otherwise) applies;
+with no devel pin, devel mode is off.
+
+**Upgrading from an older version.** Pins used to live in one central
+`~/.agent13/pins.toml`, keyed by the absolute project path. The first start in
+a project moves its entries into the project's own file - the central entry is
+removed only after the local file has been written - so existing pins keep
+working, and a project you never revisit is left untouched.
 
 ## Session Management
 
@@ -1097,7 +1105,7 @@ The question arrives as a normal turn; answer in plain text and it keeps going. 
 
 ### While it runs
 
-- The status bar shows the remaining window time. The model never sees the clock: a visible budget invites "I'm running low, let me hand back", which defeats the point
+- The status bar shows the remaining window time as `grn: -H:MM`, counting down once a second, in place of `dur:` (`grn: -0:43` = 43 minutes to go). The model never sees the clock: a visible budget invites "I'm running low, let me hand back", which defeats the point
 - The auto-context chain budget is ignored while the window is armed
 - `/pause` and `/resume` work as usual
 - `--bell N` rings when the agent stops for you, so you can hear it from another room (or so that your tmux config can change the tab to 'red')

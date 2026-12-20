@@ -16,7 +16,8 @@ from agent13.pins import (
     SECTION_SANDBOX,
     get_pinned,
     get_pinned_devel,
-    load_pins,
+    load_local_pins,
+    local_pins_file,
     pin_devel,
     remove_pin,
     set_pinned,
@@ -44,9 +45,8 @@ def pins_env(tmp_path, monkeypatch):
 
 @pytest.fixture
 def pins_file(pins_env):
-    from agent13.config_paths import get_config_dir
-
-    return get_config_dir() / "pins.toml"
+    """The project's OWN pins file: <project>/.agent13/pins.toml."""
+    return local_pins_file(pins_env)
 
 
 class TestDevelPinStore:
@@ -62,7 +62,9 @@ class TestDevelPinStore:
         assert pins_file.exists()
         with open(pins_file, "rb") as f:
             data = tomllib.load(f)
-        assert data[SECTION_DEVEL][str(pins_env.resolve())] is True
+        # No path key: the file IS the project, so the value sits under the
+        # section's semantic key.
+        assert data[SECTION_DEVEL]["enabled"] is True
 
     def test_pin_off_is_distinct_from_no_pin(self, pins_env):
         """A pinned-off project returns False, not None."""
@@ -91,9 +93,11 @@ class TestDevelPinStore:
         assert get_pinned_devel(other) is None
 
     def test_invalid_file_returns_empty(self, pins_env, pins_file):
+        # The project's .agent13/ dir only exists once something is pinned.
+        pins_file.parent.mkdir(parents=True, exist_ok=True)
         pins_file.write_text("not [valid toml ===")
         assert get_pinned_devel() is None
-        assert load_pins() == {}
+        assert load_local_pins() == {}
 
 
 class TestSectionIsolation:
@@ -104,9 +108,8 @@ class TestSectionIsolation:
         pin_devel(True)
         with open(pins_file, "rb") as f:
             data = tomllib.load(f)
-        key = str(pins_env.resolve())
-        assert data[SECTION_SANDBOX][key] == "restrictive-open"
-        assert data[SECTION_DEVEL][key] is True
+        assert data[SECTION_SANDBOX]["mode"] == "restrictive-open"
+        assert data[SECTION_DEVEL]["enabled"] is True
 
     def test_unpin_devel_leaves_sandbox(self, pins_env):
         pin_sandbox_mode(SandboxMode.OFF)
@@ -150,7 +153,7 @@ class TestSandboxPinDelegation:
 
     def test_invalid_stored_value_returns_none(self, pins_env, pins_file):
         pin_sandbox_mode(SandboxMode.OFF)
-        # Corrupt the stored mode string
+        # Corrupt the stored mode string (local file: mode = "off")
         content = pins_file.read_text().replace('"off"', '"bogus-mode"')
         pins_file.write_text(content)
         assert get_pinned_sandbox_mode() is None

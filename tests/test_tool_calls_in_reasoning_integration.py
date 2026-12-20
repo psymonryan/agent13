@@ -32,7 +32,11 @@ import pytest
 
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
-    """Temp config dir (config + pins) and a temp project dir as cwd."""
+    """Temp config dir and a temp PROJECT dir as cwd (the pin file's home).
+
+    Returns the project dir: the pins live in the project's own
+    ``.agent13/pins.toml``, not in the config dir.
+    """
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     monkeypatch.setenv("AGENT13_CONFIG_DIR", str(cfg_dir))
@@ -45,7 +49,7 @@ def isolated(tmp_path, monkeypatch):
 
     cfg = Config.from_file_or_empty()
     monkeypatch.setattr("agent13.config.get_config", lambda: cfg)
-    return cfg_dir
+    return proj
 
 
 def _make_app():
@@ -145,10 +149,11 @@ async def test_pin_writes_the_real_pins_file_and_the_status_reports_it(isolated)
         text = await _run_command(app, pilot, "/tool-calls-in-reasoning pin")
         assert "Pinned 'execute'" in text
 
-        pins_file = isolated / "pins.toml"
+        pins_file = isolated / ".agent13" / "pins.toml"
         assert pins_file.exists(), "the pin must be written to disk"
         data = tomllib.loads(pins_file.read_text(encoding="utf-8"))
-        assert list(data["tool_calls_in_reasoning"].values()) == ["execute"]
+        # No path key in the project's own file: the semantic key holds it.
+        assert data["tool_calls_in_reasoning"]["mode"] == "execute"
 
         # And the status now shows it as pinned.
         text = await _run_command(app, pilot, "/tool-calls-in-reasoning")

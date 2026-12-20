@@ -420,7 +420,6 @@ class TestExecutePrioritise:
 
         assert result.success
         assert "priority" in result.message.lower()
-        assert result.data.get("kind") == "queue"
 
     def test_prioritise_no_args(self):
         """execute_prioritise returns usage message with no args."""
@@ -455,7 +454,6 @@ class TestExecuteDeprioritise:
 
         assert result.success
         assert "priority" in result.message.lower()
-        assert result.data.get("kind") == "queue"
 
     def test_deprioritise_no_args(self):
         """execute_deprioritise returns usage message with no args."""

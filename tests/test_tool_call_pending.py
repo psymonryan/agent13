@@ -284,10 +284,10 @@ class TestToolCallPendingEmission:
 
     @pytest.mark.asyncio
     async def test_pending_emitted_on_silence(self, monkeypatch):
-        import agent13.core as core_mod
+        import agent13.turn as turn_mod
 
         # Shrink the threshold so the test doesn't sleep for real seconds
-        monkeypatch.setattr(core_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
+        monkeypatch.setattr(turn_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
         agent = _make_agent()
         order = []
 
@@ -325,9 +325,9 @@ class TestToolCallPendingEmission:
 
     @pytest.mark.asyncio
     async def test_pending_emitted_only_once(self, monkeypatch):
-        import agent13.core as core_mod
+        import agent13.turn as turn_mod
 
-        monkeypatch.setattr(core_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
+        monkeypatch.setattr(turn_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
         agent = _make_agent()
         pending_count = []
 
@@ -365,9 +365,9 @@ class TestToolCallPendingEmission:
 
     @pytest.mark.asyncio
     async def test_no_pending_when_tokens_flow(self, monkeypatch):
-        import agent13.core as core_mod
+        import agent13.turn as turn_mod
 
-        monkeypatch.setattr(core_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
+        monkeypatch.setattr(turn_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
         agent = _make_agent()
         order = []
 
@@ -388,9 +388,9 @@ class TestToolCallPendingEmission:
 
     @pytest.mark.asyncio
     async def test_no_pending_after_tool_call_started(self, monkeypatch):
-        import agent13.core as core_mod
+        import agent13.turn as turn_mod
 
-        monkeypatch.setattr(core_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
+        monkeypatch.setattr(turn_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
         agent = _make_agent()
         order = []
 
@@ -433,9 +433,9 @@ class TestToolCallPendingEmission:
     async def test_pending_rearms_after_reasoning(self, monkeypatch):
         """The user-reported pattern: silent gap (false alarm) -> thinking
         -> tool-call silence. The second silence must get its own signal."""
-        import agent13.core as core_mod
+        import agent13.turn as turn_mod
 
-        monkeypatch.setattr(core_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
+        monkeypatch.setattr(turn_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
         agent = _make_agent()
         order = []
 
@@ -487,9 +487,9 @@ class TestToolCallPendingEmission:
     async def test_pending_rearms_after_content(self, monkeypatch):
         """Same re-arm contract for content tokens (preamble before a tool
         call: 'I'll write that file...' -> silent buffering)."""
-        import agent13.core as core_mod
+        import agent13.turn as turn_mod
 
-        monkeypatch.setattr(core_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
+        monkeypatch.setattr(turn_mod, "TOOL_CALL_PENDING_SILENCE", 0.0)
         agent = _make_agent()
         order = []
 

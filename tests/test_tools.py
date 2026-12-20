@@ -68,6 +68,47 @@ class TestGetTools:
         assert "square_number" in tool_names
 
 
+class TestToolRequiredOverride:
+    """The command tool forces its parameter required even though it defaults."""
+
+    @pytest.mark.asyncio
+    async def test_command_tool_declares_command_required(self):
+        """command's parameter defaults to None, so only the override lists it."""
+        tools = {t["function"]["name"]: t for t in get_tools()}
+        required = tools["command"]["function"]["parameters"].get("required")
+
+        assert required == ["command"]
+
+    @pytest.mark.asyncio
+    async def test_genuinely_required_param_still_derived(self):
+        """A no-default parameter is still derived, not clobbered by the change."""
+        tools = {t["function"]["name"]: t for t in get_tools()}
+        required = tools["square_number"]["function"]["parameters"].get("required")
+
+        assert required == ["x"]
+
+    def test_required_override_merges_and_dedupes(self):
+        """The override joins the derived list; a name in both appears once,
+        and an all-default tool without an override still emits no key."""
+        import tools
+        from tools import tool
+
+        @tool(required=["x"])
+        def override_derived(x, y=None):
+            return x
+
+        @tool
+        def all_default(a=None, b=None):
+            return a
+
+        schemas = {
+            s["function"]["name"]: s["function"]["parameters"].get("required")
+            for s in tools._schemas
+        }
+        assert schemas["override_derived"] == ["x"]
+        assert schemas["all_default"] is None
+
+
 class TestGetToolNames:
     """Tests for get_tool_names function."""
 

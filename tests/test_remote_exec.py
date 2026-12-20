@@ -2,6 +2,9 @@
 
 import asyncio
 import base64
+import os
+import re
+
 import pytest
 
 from agent13.remote_exec import (
@@ -826,8 +829,15 @@ class TestRunRemoteCommand:
             )
 
         assert result["truncated"] is True
-        assert len(result["stdout"]) <= 1000 + 100  # Allow for truncation message
-        assert "truncated" in result["stdout"]
+        # Inline is head + marker + tail: budget//2 bytes each side plus the
+        # marker naming the complete spill file.
+        assert len(result["stdout"]) <= 1000 + 250
+        assert "bytes elided" in result["stdout"]
+        assert "full output saved to" in result["stdout"]
+        assert result["stdout_bytes"] == 200000
+        # The referenced file holds the COMPLETE stream.
+        path = re.search(r"full output saved to (\S+) for reference", result["stdout"]).group(1)
+        assert os.path.getsize(path) == 200000
 
 
 class TestEncodingGuarantees:

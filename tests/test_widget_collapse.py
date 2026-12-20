@@ -171,7 +171,6 @@ class TestCollapseVerbs:
         result = execute_collapse(kind, "hide", s.collapsed, s.set)
         assert result.success is True
         assert s.collapsed is True
-        assert result.data["collapsed"] is True
         assert "collapsed for this session" in result.message
 
     @pytest.mark.parametrize("kind", ["reasoning", "toolview"])
@@ -180,7 +179,6 @@ class TestCollapseVerbs:
         result = execute_collapse(kind, "show", s.collapsed, s.set)
         assert result.success is True
         assert s.collapsed is False
-        assert result.data["collapsed"] is False
         assert "expanded for this session" in result.message
 
     def test_verbs_are_case_and_space_insensitive(self):
@@ -242,11 +240,11 @@ class TestCollapsePins:
         assert unpin_reasoning() is False
 
     def test_helpers_use_the_documented_sections(self, pins_env):
-        from agent13.pins import load_pins
+        from agent13.pins import load_local_pins
 
         pin_reasoning(True)
         pin_toolview(True)
-        sections = load_pins()
+        sections = load_local_pins()
         assert list(sections) == [SECTION_REASONING, SECTION_TOOLVIEW]
 
     def test_non_bool_stored_value_reads_as_no_pin(self, pins_env):
@@ -308,7 +306,6 @@ class TestPrettyVerbs:
         result = execute_pretty("", s.collapsed, s.set)
         assert result.success is True
         assert s.collapsed is False
-        assert result.data["pretty"] is False
         assert "Pretty mode: off" in result.message
 
     def test_bare_toggles_off_to_on(self):

@@ -24,6 +24,44 @@ _POLITE_USAGE = (
 )
 
 
+# Declared keys of CommandResult.data - the ONE home of this contract, the
+# CommandResult analogue of EVENT_FIELDS in agent13/events.py. Value =
+# required (True) or optional (False); every key here is presence-optional
+# (data={} is valid for any command that carries no data).
+#
+# Derived from ALL write sites (this module, positional AND keyword) and ALL
+# read sites (ui/tui.py, agent13/repl.py) on 2026-12-15; the census is
+# pinned by tests/test_command_result_contract.py (AST scan of every
+# construction + a source-shape pin that no front-end reads .data.get()/.data[]
+# any more). The `model` key was dropped the same day: written by /model's
+# switch path, read by nothing.
+#
+# KNOWN DEBT - write-only keys: NONE. The 2026-12-15 census's nine
+# write-only keys (action, collapsed, interval, kind, level, msg_count,
+# pinned, pretty, quick) were ALL PRUNED on 2026-12-15: each had zero
+# front-end readers (the only reader anywhere was two test assertions on
+# `kind`, dropped with it), and the `pane` field + `refresh_status` are the
+# dedicated side-effect mechanisms. A future write-only key must be pruned
+# or given a reader - the contract test's census guard is the alarm.
+DATA_FIELDS: dict[str, bool] = {
+    "agent_message": False,
+    "base_url": False,
+    "clear_mode": False,
+    "current": False,
+    "load_path": False,
+    "mcp_action": False,
+    "mcp_configure": False,
+    "models": False,
+    "prompt_picker": False,
+    "providers": False,
+    "snippet_added": False,
+    "snippet_removed": False,
+    "snippet_text": False,
+    "tools_configure": False,
+    "user_text": False,
+}
+
+
 @dataclass
 class CommandResult:
     """Result of a shared command operation.
@@ -33,6 +71,10 @@ class CommandResult:
 
     refresh_status: the agent/config state changed, re-read the status bar.
     pane: keep the info pane open in this mode ("history", "queue", ...).
+
+    ``data`` is a declared dict (DATA_FIELDS above): an undeclared key raises
+    at construction, and ``field()`` is the checked read - a typo must not
+    look like "the command had nothing to say".
     """
 
     success: bool
@@ -40,6 +82,36 @@ class CommandResult:
     data: dict[str, Any] = field(default_factory=dict)
     refresh_status: bool = False
     pane: str | None = None
+
+    def __post_init__(self) -> None:
+        unknown = sorted(set(self.data) - set(DATA_FIELDS))
+        if unknown:
+            raise ValueError(
+                f"undeclared key(s) {', '.join(unknown)} in CommandResult.data; "
+                f"declared: {', '.join(sorted(DATA_FIELDS))}"
+            )
+        missing = sorted(
+            k for k, required in DATA_FIELDS.items() if required and k not in self.data
+        )
+        if missing:
+            raise ValueError(
+                f"missing required key(s) {', '.join(missing)} in "
+                f"CommandResult.data; got: {', '.join(sorted(self.data)) or '(none)'}"
+            )
+
+    def field(self, key: str, default: Any = None) -> Any:
+        """Read a declared key of this result's data.
+
+        A key that is not declared raises KeyError naming what IS declared -
+        a typo must not look like "the command had nothing to say".
+        ``default`` covers a declared key that is absent.
+        """
+        if key not in DATA_FIELDS:
+            raise KeyError(
+                f"CommandResult.data carries no {key!r}; declared: "
+                f"{', '.join(sorted(DATA_FIELDS))}"
+            )
+        return self.data.get(key, default)
 
 
 def execute_save(agent, args: str) -> CommandResult:
@@ -78,9 +150,7 @@ def execute_save(agent, args: str) -> CommandResult:
     try:
         save_context(agent, str(path))
         msg_count = len(agent.messages)
-        return CommandResult(
-            True, f"Saved: {path} ({msg_count} messages)", {"msg_count": msg_count}
-        )
+        return CommandResult(True, f"Saved: {path} ({msg_count} messages)")
     except Exception as e:
         return CommandResult(False, f"Error saving: {e}")
 
@@ -235,14 +305,12 @@ def _delete_history(agent, spec: str) -> CommandResult:
         return CommandResult(
             True,
             f"Deleted group {indices[0]}",
-            {"kind": "history"},
             refresh_status=True,
         )
     else:
         return CommandResult(
             True,
             f"Deleted groups {indices[0]}-{indices[-1]} ({len(all_indices)} messages)",
-            {"kind": "history"},
             refresh_status=True,
         )
 
@@ -279,14 +347,12 @@ def _delete_queue(agent, spec: str) -> CommandResult:
         return CommandResult(
             True,
             f"Removed queue item: {text_preview}",
-            {"kind": "queue"},
             refresh_status=True,
         )
     else:
         return CommandResult(
             True,
             f"Removed {len(removed_items)} queue items ({indices[0]}-{indices[-1]})",
-            {"kind": "queue"},
             refresh_status=True,
         )
 
@@ -298,7 +364,7 @@ def _delete_save(spec: str) -> CommandResult:
     save_path = resolve_save_path(spec)
     if save_path.exists():
         save_path.unlink()
-        return CommandResult(True, f"Deleted save: {spec}", {"kind": "save"})
+        return CommandResult(True, f"Deleted save: {spec}")
     else:
         return CommandResult(False, f"Save not found: {spec}")
 
@@ -404,7 +470,7 @@ def execute_prioritise(agent, args: str) -> CommandResult:
     except ValueError:
         return CommandResult(False, "Invalid index format")
     if agent.queue.set_priority_at(idx, True):
-        return CommandResult(True, f"Item {idx} marked as priority", {"kind": "queue"})
+        return CommandResult(True, f"Item {idx} marked as priority")
     return CommandResult(False, f"Invalid queue index: {idx}")
 
 
@@ -417,7 +483,7 @@ def execute_deprioritise(agent, args: str) -> CommandResult:
     except ValueError:
         return CommandResult(False, "Invalid index format")
     if agent.queue.set_priority_at(idx, False):
-        return CommandResult(True, f"Item {idx} priority removed", {"kind": "queue"})
+        return CommandResult(True, f"Item {idx} priority removed")
     return CommandResult(False, f"Invalid queue index: {idx}")
 
 
@@ -457,18 +523,17 @@ def execute_grind(agent, args: str) -> CommandResult:
     args = args.strip()
     if not args:
         if not agent.goal_active:
-            kept = f" - goal text kept: {agent._goal_text}" if agent._goal_text else ""
+            kept = f" - goal text kept: {agent.goal_text}" if agent.goal_text else ""
             _log_goal_command(agent, "show", args)
             return CommandResult(True, f"No grind active{kept}")
         _log_goal_command(agent, "show", args)
         return CommandResult(
             True,
             "Grind: {text}\n  window {window}, {left} remaining".format(
-                text=agent._goal_text or "no goal text",
+                text=agent.goal_text or "no goal text",
                 window=goal_rules.format_window(agent.goal_window),
                 left=goal_rules.format_window(agent.goal_remaining),
             ),
-            {"kind": "goal"},
             refresh_status=True,
         )
 
@@ -477,7 +542,7 @@ def execute_grind(agent, args: str) -> CommandResult:
         # log action names follow the command, not the shared effect - after
         # the fact the log is the only place the two can be told apart.
         if args.lower() == "off":
-            kept = agent._goal_text
+            kept = agent.goal_text
             agent.stop_goal()
             _log_goal_command(agent, "stop", args, kept_text=kept)
             message = (
@@ -486,11 +551,11 @@ def execute_grind(agent, args: str) -> CommandResult:
                 else "Grind stopped - no goal text to keep"
             )
         else:
-            dropped = agent._goal_text
+            dropped = agent.goal_text
             agent.clear_goal()
             _log_goal_command(agent, "clear", args, cleared_text=dropped)
             message = "Grind cleared"
-        return CommandResult(True, message, {"kind": "goal"}, refresh_status=True)
+        return CommandResult(True, message, refresh_status=True)
 
     seconds, text = goal_rules.parse_duration(args)
     if seconds is None:
@@ -512,10 +577,9 @@ def execute_grind(agent, args: str) -> CommandResult:
     return CommandResult(
         True,
         "Grind armed: {text}\n  window {window}".format(
-            text=agent._goal_text or "no goal text",
+            text=agent.goal_text or "no goal text",
             window=goal_rules.format_window(agent.goal_window),
         ),
-        {"kind": "goal"},
         refresh_status=True,
     )
 
@@ -551,9 +615,6 @@ def execute_polite(agent, args: str) -> CommandResult:
       /polite N   - enable with poll interval N seconds
       /polite off - disable (silent no-op if not enabled)
       /polite     - show usage
-
-    Returns CommandResult with data['action'] = 'enabled'|'disabled' and
-    data['interval'] (when enabled) for UI side-effects.
     """
     args = args.strip()
     if not args:
@@ -570,14 +631,12 @@ def execute_polite(agent, args: str) -> CommandResult:
             return CommandResult(
                 True,
                 "Polite mode not enabled",
-                {"action": "disabled"},
                 refresh_status=True,
             )
         agent.disable_polite()
         return CommandResult(
             True,
             "Polite mode disabled",
-            {"action": "disabled"},
             refresh_status=True,
         )
 
@@ -594,13 +653,11 @@ def execute_polite(agent, args: str) -> CommandResult:
         return CommandResult(
             True,
             "Rude mode enabled",
-            {"action": "enabled", "interval": interval},
             refresh_status=True,
         )
     return CommandResult(
         True,
         f"Polite mode enabled (interval {interval}s)",
-        {"action": "enabled", "interval": interval},
         refresh_status=True,
     )
 
@@ -893,11 +950,15 @@ def execute_tools(agent, args: str = "") -> CommandResult:
             line += f"  modes: {', '.join(mode_strs)}"
         lines.append(line)
 
-        if len(tool["param_combos"]) > 1:
-            for combo in tool["param_combos"]:
-                lines.append(
-                    f"    {combo['combo']}={combo['successes']}/{combo['calls']}"
-                )
+        # Per-combo lines are suppressed for a single combo (the tool's own
+        # line already says it) - EXCEPT when that combo is empty: a tool
+        # only ever called with NO arguments is the signature of a provider
+        # dropping a tool call's parameters, and it has to be visible.
+        combos = tool["param_combos"]
+        if len(combos) > 1 or (combos and combos[0]["combo"] == ""):
+            for combo in combos:
+                label = combo["combo"] or "(no arguments)"
+                lines.append(f"    {label}={combo['successes']}/{combo['calls']}")
 
     return CommandResult(True, "\n".join(lines), pane="tools")
 
@@ -1151,9 +1212,7 @@ def execute_model(agent, args: str) -> CommandResult:
         )
 
     agent.set_model(model)
-    return CommandResult(
-        True, f"Model set to: {model}", data={"model": model}, refresh_status=True
-    )
+    return CommandResult(True, f"Model set to: {model}", refresh_status=True)
 
 
 def execute_provider(agent, args: str) -> CommandResult:
@@ -1353,9 +1412,7 @@ def execute_reasoning_effort(agent, args: str) -> CommandResult:
             msg = f"Quick: {quick} ({source})\n  {detail}"
             if pinned_quick and pinned_quick != quick:
                 msg += f"\n  Pinned quick value for this project: {pinned_quick}"
-            return CommandResult(
-                True, msg, {"quick": quick, "pinned": pinned_quick}
-            )
+            return CommandResult(True, msg)
         if rest == "pin":
             quick = getattr(agent, "reasoning_quick_level", DEFAULT_QUICK_VALUE)
             if quick == "off":
@@ -1398,7 +1455,6 @@ def execute_reasoning_effort(agent, args: str) -> CommandResult:
         return CommandResult(
             True,
             f"Quick: {value} - {_quick_detail(agent, value)}",
-            {"quick": value},
         )
 
     if not args:
@@ -1425,7 +1481,6 @@ def execute_reasoning_effort(agent, args: str) -> CommandResult:
         return CommandResult(
             True,
             msg,
-            {"level": level, "pinned": pinned, "quick": quick},
         )
 
     if args == "pin":
@@ -1463,7 +1518,6 @@ def execute_reasoning_effort(agent, args: str) -> CommandResult:
     return CommandResult(
         True,
         f"Reasoning effort: {args} - {state}",
-        {"level": args},
         refresh_status=True,
     )
 
@@ -3111,9 +3165,7 @@ def execute_collapse(
         want = args == "hide"
         set_collapsed(want)
         state = "collapsed" if want else "expanded"
-        return CommandResult(
-            True, f"{label}: {state} for this session", {"collapsed": want}
-        )
+        return CommandResult(True, f"{label}: {state} for this session")
 
     if args == "pin":
         pin(collapsed)
@@ -3187,9 +3239,7 @@ def execute_pretty(args: str, pretty: bool, set_pretty) -> CommandResult:
         )
 
     set_pretty(want)
-    return CommandResult(
-        True, f"Pretty mode: {'on' if want else 'off'}", {"pretty": want}
-    )
+    return CommandResult(True, f"Pretty mode: {'on' if want else 'off'}")
 
 
 # ---------------------------------------------------------------------------

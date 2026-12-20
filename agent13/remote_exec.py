@@ -45,6 +45,7 @@ from agent13.sandbox import (
     _decode_output,
     _kill_process_tree,
 )
+from agent13.stream_capture import Captured, StreamCapture
 
 # Session cache: host -> "posix" | "powershell"
 _remote_shell_cache: dict[str, str] = {}
@@ -377,20 +378,21 @@ async def run_remote_command(
     except Exception:
         pass  # stdin write failure will surface as a remote error
 
-    # Pump both streams into chunk lists so partial output survives a
-    # timeout kill (same pattern as run_sandboxed_async).
-    chunks_out: list[bytes] = []
-    chunks_err: list[bytes] = []
+    # Pump both streams into a StreamCapture so partial output survives a
+    # timeout kill AND the complete stream lands in a spill file once it
+    # outgrows the budget (same sink as run_sandboxed_async).
+    cap_out = StreamCapture("command", max_output, "stdout")
+    cap_err = StreamCapture("command", max_output, "stderr")
 
-    async def _pump(stream, chunks: list[bytes]) -> None:
+    async def _pump(stream, cap: StreamCapture) -> None:
         while True:
             chunk = await stream.read(65536)
             if not chunk:
                 break
-            chunks.append(chunk)
+            cap.feed(chunk)
 
-    pump_out = asyncio.create_task(_pump(process.stdout, chunks_out))
-    pump_err = asyncio.create_task(_pump(process.stderr, chunks_err))
+    pump_out = asyncio.create_task(_pump(process.stdout, cap_out))
+    pump_err = asyncio.create_task(_pump(process.stderr, cap_err))
 
     try:
         timed_out = False
@@ -407,32 +409,21 @@ async def run_remote_command(
         except asyncio.TimeoutError:
             await _kill_process_tree(process)
 
-        stdout = _decode_output(b"".join(chunks_out))
-        stderr = _decode_output(b"".join(chunks_err))
+        stdout, stderr = cap_out.finish(), cap_err.finish()
 
         if timed_out:
             return _remote_timeout_result(
-                timeout, stdout, stderr, host, shell, max_output
+                timeout, stdout, stderr, host, shell
             )
-
-        truncated = False
-        if len(stdout) > max_output:
-            stdout = (
-                stdout[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-            )
-            truncated = True
-        if len(stderr) > max_output:
-            stderr = (
-                stderr[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-            )
-            truncated = True
 
         return {
             "success": process.returncode == 0,
             "exit_code": process.returncode,
-            "stdout": stdout,
-            "stderr": stderr,
-            "truncated": truncated,
+            "stdout": stdout.text,
+            "stderr": stderr.text,
+            "stdout_bytes": stdout.total_bytes,
+            "stderr_bytes": stderr.total_bytes,
+            "truncated": stdout.spilled or stderr.spilled,
             "timed_out": False,
             "status": "completed",
             "output_encoding": "utf-8",
@@ -481,21 +472,17 @@ async def run_remote_command(
 
 def _remote_timeout_result(
     timeout: float,
-    stdout: str,
-    stderr: str,
+    stdout: Captured,
+    stderr: Captured,
     host: str,
     shell: str,
-    max_output: int,
 ) -> dict:
-    """Build the result dict for a timed-out remote command."""
-    truncated = False
-    if len(stdout) > max_output:
-        stdout = stdout[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-        truncated = True
-    if len(stderr) > max_output:
-        stderr = stderr[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-        truncated = True
+    """Build the result dict for a timed-out remote command.
 
+    Output captured before the kill is preserved exactly as the normal path
+    captures it (head + marker + tail, complete stream on disk when it
+    outgrew the budget).
+    """
     message = (
         f"Remote command timed out after {timeout} seconds on {host}. "
         f"If it legitimately needs longer, re-run with a larger timeout "
@@ -504,14 +491,16 @@ def _remote_timeout_result(
         "(reads stdin, prompts), it was blocked - the script's stdin is "
         "the base64 payload, not a tty."
     )
-    stderr = (stderr + "\n" if stderr else "") + message
+    stderr_text = (stderr.text + "\n" if stderr.text else "") + message
 
     return {
         "success": False,
         "exit_code": -1,
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": truncated,
+        "stdout": stdout.text,
+        "stderr": stderr_text,
+        "stdout_bytes": stdout.total_bytes,
+        "stderr_bytes": stderr.total_bytes,
+        "truncated": stdout.spilled or stderr.spilled,
         "timed_out": True,
         "status": "timeout",
         "output_encoding": "utf-8",

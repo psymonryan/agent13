@@ -377,6 +377,7 @@ async def test_real_error_still_shows_error_panel():
         data={
             "message": "Connection refused",
             "error_type": "connection",
+            "exception": ConnectionError("Connection refused"),
         },
     )
     await tui.on_error_event(real_error)
@@ -428,6 +429,7 @@ async def test_esc_shows_interrupt_panel_and_silently_absorbs_cancelled():
         data={
             "message": "Processing cancelled",
             "error_type": "cancelled",
+            "exception": asyncio.CancelledError(),
         },
     )
     await tui.on_error_event(cancel_event)

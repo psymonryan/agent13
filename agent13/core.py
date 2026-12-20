@@ -4,7 +4,6 @@ import asyncio
 import datetime
 import hashlib
 import json
-import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -24,6 +23,7 @@ from agent13.polite import (
 )
 from agent13.message_history import MessageHistory, is_turn_start
 from agent13 import goal as goal_rules
+from agent13.goal_window import GoalWindow
 from agent13.truth_format import (
     count_facts,
     encoding_of,
@@ -45,9 +45,6 @@ from agent13.queue import AgentQueue, QueueItem
 from agent13.llm import (
     append_assistant_message,
     categorize_error,
-    detect_tool_calls_in_reasoning,
-    is_transient_backend_error,
-    is_unrecoverable_stream_error,
     LLMError,
     reload_agents_md,
 )
@@ -78,34 +75,6 @@ from agent13.vision import (
     resize_image_uri,
 )
 from tools import ToolResult
-
-# Seconds of stream silence (no visible tokens, only keep-alive chunks) before
-# core emits TOOL_CALL_PENDING. Providers that buffer whole tool calls (mlx-lm)
-# send a keep-alive every ~10s while generating; 5s means the placeholder
-# appears on the first keep-alive past the threshold. Normal responses start
-# streaming content within ~1s of the role chunk, so they never trip this.
-TOOL_CALL_PENDING_SILENCE = 5.0
-
-# Max number of times to re-issue an LLM stream that came back empty
-# (zero bytes). The first retry is the real fix: after a long pause the
-# pooled HTTP connection has gone stale, and re-issuing on a fresh
-# connection recovers. The extra attempt is insurance against a
-# transient backend hiccup; more just delays surfacing the failure.
-_MAX_EMPTY_STREAM_RETRIES = 2
-# Delay before the second retry (the first is immediate - a fresh
-# connection is the fix, there is nothing to wait for). Don't hammer a
-# struggling backend.
-_EMPTY_STREAM_RETRY_BACKOFF = 0.5
-
-# Agent-level retries for a TRANSIENT backend refusal - a 5xx (llama-swap's
-# memory ceiling), a dropped connection, a timeout, a rate limit. The SDK
-# retries twice itself, but its backoff totals ~1-2s, which is far too short
-# for a memory ceiling that clears only when another model unloads. Three
-# attempts over about a minute, then the turn PARKS resumable: a refusal that
-# persists must not be hammered all night, and must never be mistaken for a
-# turn that completed (see is_transient_backend_error in llm.py).
-_MAX_API_RETRIES = 3
-_API_RETRY_BACKOFF = (5, 15, 45)
 
 # Every tool that can CHANGE a file, for the restart probe's `first_write`.
 # Not just the two file tools: write_file writes text only
@@ -153,35 +122,6 @@ if TYPE_CHECKING:
     from agent13.mcp import MCPManager
 
 
-# Configuration constants
-REASONING_TOOL_CALL_NOTIFICATION_DURATION = 30.0  # seconds
-
-
-def _sanitize_json_args(tool_name: str, raw: str) -> str:
-    """Validate and re-serialise tool call arguments for message history.
-
-    Streaming may accumulate malformed JSON (truncated responses, bad escapes,
-    unterminated strings).  Storing raw corrupts every subsequent API call —
-    the backend re-parses the full message history and 500s on bad JSON.
-
-    Round-trip through json.loads/dumps to guarantee valid JSON in storage.
-    Falls back to '{}' on any parse failure so the message sequence is
-    always API-safe, independent of tool execution error handling.
-    """
-    try:
-        return json.dumps(json.loads(raw)) if raw else "{}"
-    except (json.JSONDecodeError, TypeError):
-        log_error(
-            Exception("malformed tool call arguments"),
-            {
-                "context": "sanitize_json_args",
-                "name": tool_name,
-                "arguments": raw[:200] if raw else "",
-            },
-        )
-        return "{}"
-
-
 # Degeneration guard: the tail window and garbage threshold for the
 # keep-vs-drop decision. docs_archive/degeneration_guard_plan.md.
 _DEGENERATE_TAIL_CHARS = 6000
@@ -202,6 +142,29 @@ def _degenerate_tail_is_garbage(content: str, reasoning: str) -> bool:
         return False
     non_ws = sum(1 for ch in tail if not ch.isspace())
     return (non_ws / len(tail)) < _DEGENERATE_TAIL_MIN_NON_WS
+
+
+def _tool_result_failed(result) -> bool:
+    """Did a tool result report a failure?
+
+    Two shapes are in use.  The file/mindmap/MCP tools return a dict with an
+    ``error`` KEY; the command/sandbox/remote-job tools return a result dict
+    carrying ``success: False`` - a non-zero exit, a timeout, a missing
+    argument, a failed poll.  Checking only for the key (what this did until
+    2026-12-13) scored every ``command`` failure as a SUCCESS, including a
+    call that arrived with no arguments at all: exactly the number that shows
+    a provider dropping a tool call's parameters.
+
+    A non-JSON result is not a failure: a plain string is no evidence, and
+    every tool that reports a failure reports it as JSON.
+    """
+    try:
+        data = json.loads(result)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return "error" in data or data.get("success") is False
 
 
 @dataclass
@@ -227,12 +190,9 @@ class ToolStats:
         # Increment call count
         self.calls[name] = self.calls.get(name, 0) + 1
 
-        # Check for success (no error in result)
-        try:
-            result_data = json.loads(result)
-            is_success = "error" not in result_data
-        except (json.JSONDecodeError, TypeError):
-            is_success = True  # Non-JSON result is success
+        # A failure is a result dict carrying `error` or `success: False` -
+        # see _tool_result_failed for the shapes and why both are checked.
+        is_success = not _tool_result_failed(result)
 
         if is_success:
             self.successes[name] = self.successes.get(name, 0) + 1
@@ -640,23 +600,12 @@ class Agent:
         # sees the remaining time - a visible budget invites "I'm running
         # low, let me consolidate and hand back", which is the failure this
         # exists to prevent (2026-11-02 01:53: 6h 34m of window left).
-        self._goal_text = ""  # Sticky: only /grind off clears it
-        self._goal_deadline = 0.0  # epoch; 0.0 = no window
-        self._goal_set_at = 0.0  # epoch; the window length is deadline - this
-        # A question turn is in flight / its answer is unparsed. Persisted so
-        # a restart cannot resurrect a cancelled question (load clears both).
-        self._goal_question_pending = False
-        self._goal_answer_pending = False
-        # The question turn's token cost, accumulated while a question is in
-        # flight so tps_goal_idle can report what the loop costs: prompt is the
-        # MAX seen (the context size of the round-trip) and completion is the
-        # SUM (everything generated, including a restart's continuation).
-        self._goal_question_tokens = {"prompt": 0, "completion": 0}
-        # The last continuation message the harness injected (the rendered
-        # GOAL_ITEM line). Only the misattribution detector reads it: a
-        # wrap-up that cites one of these as user direction is writing a false
-        # provenance record, and this is the instrument that says so.
-        self._goal_last_item = ""
+        # The state machine (deadline latch, sticky text, question flags,
+        # token accounting) lives in agent13/goal_window.py; the Agent keeps
+        # the forwarders below and every EFFECT (queue, history, records,
+        # logs). The chain counter is owned by auto-context, not by the
+        # window: stopping/expiring zeroes it HERE, visibly.
+        self._goal = GoalWindow()
         self._auto_context_snapshot_count = (
             0  # Per-session monotonic (snapshot filenames)
         )
@@ -943,18 +892,11 @@ class Agent:
                 self.prompt_tokens = data.get("prompt_tokens", 0)
                 self.completion_tokens = data.get("completion_tokens", 0)
                 self.total_tokens = data.get("total_tokens", 0)
-                # Attribute the question turn's cost to the goal window: the
-                # flag is exactly "a question turn is in flight". Prompt is the
-                # MAX (the round-trip's context size, so a restart's second
-                # call does not double-count it) and completion is the SUM.
-                if self._goal_question_pending:
-                    self._goal_question_tokens["prompt"] = max(
-                        self._goal_question_tokens["prompt"],
-                        data.get("prompt_tokens", 0),
-                    )
-                    self._goal_question_tokens["completion"] += data.get(
-                        "completion_tokens", 0
-                    )
+                # Attribute the question turn's cost to the goal window
+                # (max prompt / sum completion, only while in flight).
+                self._goal.note_tokens(
+                    data.get("prompt_tokens", 0), data.get("completion_tokens", 0)
+                )
                 await self.emit(AgentEvent.TOKEN_USAGE, data)
                 if is_debug_enabled():
                     # Per-call reasoning volume rides the gated usage event:
@@ -2601,7 +2543,7 @@ class Agent:
         the tail, and a false positive costs one log line while a false
         negative costs the failure above.
         """
-        if not self._goal_last_item:
+        if not self._goal.last_item:
             return
         path = self._session_journal_path
         if not path:
@@ -2613,7 +2555,7 @@ class Agent:
         lowered = block.lower()
         if not any(phrase in lowered for phrase in self._USER_ATTRIBUTION):
             return
-        prefix = self._goal_last_item[:40]
+        prefix = self._goal.last_item[:40]
         if prefix not in block:
             return
         if is_debug_enabled():
@@ -2829,53 +2771,106 @@ class Agent:
     # agent13/goal.py; this section owns the state and the two injection
     # points (the chain restart and the idle hook).
 
+    # --- Goal window: the state machine lives in agent13/goal_window.py,
+    # the effects stay here. The private-named properties carry SETTERS on
+    # purpose: tests drive agent._goal_deadline = ... directly and
+    # persistence.py writes agent._goal_text - the seam stays, the state has
+    # one home.
+
     @property
     def goal_active(self) -> bool:
         """True while a goal window is open. Deadline-only: the text is
         optional, so an empty text must not disarm the window."""
-        return self._goal_deadline > 0 and time.time() < self._goal_deadline
+        return self._goal.active
 
     @property
     def goal_remaining(self) -> float:
         """Seconds left in the window (0.0 when none). User-facing only."""
-        if not self.goal_active:
-            return 0.0
-        return max(0.0, self._goal_deadline - time.time())
+        return self._goal.remaining
 
     @property
     def goal_window(self) -> float:
         """The window's length in seconds (0.0 once it has expired)."""
-        if self._goal_deadline <= 0 or self._goal_set_at <= 0:
-            return 0.0
-        return self._goal_deadline - self._goal_set_at
+        return self._goal.window_length
+
+    @property
+    def goal_text(self) -> str:
+        """The goal text (sticky: only /grind clear empties it)."""
+        return self._goal.text
+
+    @property
+    def _goal_text(self) -> str:
+        return self._goal.text
+
+    @_goal_text.setter
+    def _goal_text(self, value: str) -> None:
+        self._goal.text = value
+
+    @property
+    def _goal_deadline(self) -> float:
+        return self._goal.deadline
+
+    @_goal_deadline.setter
+    def _goal_deadline(self, value: float) -> None:
+        self._goal.deadline = value
+
+    @property
+    def _goal_set_at(self) -> float:
+        return self._goal.set_at
+
+    @_goal_set_at.setter
+    def _goal_set_at(self, value: float) -> None:
+        self._goal.set_at = value
+
+    @property
+    def _goal_question_pending(self) -> bool:
+        return self._goal.question_pending
+
+    @_goal_question_pending.setter
+    def _goal_question_pending(self, value: bool) -> None:
+        self._goal.question_pending = value
+
+    @property
+    def _goal_answer_pending(self) -> bool:
+        return self._goal.answer_pending
+
+    @_goal_answer_pending.setter
+    def _goal_answer_pending(self, value: bool) -> None:
+        self._goal.answer_pending = value
+
+    @property
+    def _goal_question_tokens(self) -> dict:
+        return self._goal.question_tokens
+
+    @_goal_question_tokens.setter
+    def _goal_question_tokens(self, value: dict) -> None:
+        self._goal.question_tokens = value
+
+    @property
+    def _goal_last_item(self) -> str:
+        return self._goal.last_item
+
+    @_goal_last_item.setter
+    def _goal_last_item(self, value: str) -> None:
+        self._goal.last_item = value
 
     def set_goal(self, seconds: float, text: str | None = None) -> None:
-        """Arm (or re-arm) the window, keeping the text unless one is given.
-
-        Sticky text is what removes the need for a sentinel: there is no empty
-        state to fill, and a sentinel such as "continue towards your goal"
-        would refer to a goal the model cannot see.
-        """
-        now = time.time()
-        self._goal_deadline = now + seconds
-        self._goal_set_at = now
-        if text is not None:
-            self._goal_text = text
+        """Arm (or re-arm) the window; GoalWindow.arm owns the sticky-text rule."""
+        self._goal.arm(seconds, text)
 
     def stop_goal(self) -> None:
         """`/grind off`: close the window, KEEPING the goal text.
 
         Everything the window owns except the text: the deadline, the window
-        length, the chain counter and both question flags. The text survives
-        because it is what a later bare ``/grind 4h`` re-arms - "off" stops the
-        clock, it does not forget what the user asked for. Only
-        :meth:`clear_goal` forgets.
+        length and both question flags. The text survives because it is what
+        a later bare ``/grind 4h`` re-arms - "off" stops the clock, it does
+        not forget what the user asked for. Only :meth:`clear_goal` forgets.
+
+        The chain counter is owned by auto-context, NOT by the window:
+        zeroing it is an Agent-side effect of stopping, made visible here.
         """
-        self._goal_deadline = 0.0
-        self._goal_set_at = 0.0
+        self._goal.stop()
         self._auto_context_chain_used = 0
-        self._goal_question_pending = False
-        self._goal_answer_pending = False
 
     def clear_goal(self) -> None:
         """`/grind clear`: stop the window AND forget the goal text.
@@ -2887,36 +2882,20 @@ class Agent:
         going, not the work in flight.
         """
         self.stop_goal()
-        self._goal_text = ""
+        self._goal.text = ""
 
     def _expire_goal(self) -> None:
-        """Close an expired window, once.
+        """Close an expired window, once (GoalWindow.expire is the latch).
 
-        The deadline is its own latch: clearing it makes the transition
-        one-shot without a new field, so the chain counter is zeroed exactly
-        once and then accumulates again - the budget binds for the wind-down.
-        Zeroing "wherever the budget is evaluated while expired" would zero on
-        every evaluation, so the budget would never bind again.
-
-        _goal_set_at goes too: it feeds only the window length, and leaving it
-        would make deadline - set_at negative (a window that reads backwards).
-        The goal TEXT survives - it is what /grind re-arms and what the status
-        line shows.
-
-        The two question flags go with it, for the same reason load_context
-        clears them: a question whose window has closed is not resumable, and
-        leaving the flag set would let the NEXT window consume the old answer
-        as if it had just been given.
+        Zeroing the chain counter happens HERE, not in the window: the
+        counter is auto-context's, and the transition report is what tells
+        the Agent to reset it. The deadline being its own latch is what makes
+        the transition one-shot - the budget binds for the wind-down.
         """
-        if self._goal_deadline and time.time() >= self._goal_deadline:
-            window = self._goal_deadline - self._goal_set_at
-            chain_before = self._auto_context_chain_used
-            question_was_pending = self._goal_question_pending
-            self._goal_deadline = 0.0
-            self._goal_set_at = 0.0
+        chain_before = self._auto_context_chain_used
+        event = self._goal.expire()
+        if event is not None:
             self._auto_context_chain_used = 0
-            self._goal_question_pending = False
-            self._goal_answer_pending = False
             if is_debug_enabled():
                 # The wind-down boundary: the one place the chain budget is
                 # handed back. Logged because "the budget never bound again"
@@ -2924,11 +2903,11 @@ class Agent:
                 log_tps_event(
                     "goal_expired",
                     {
-                        "window_s": round(window, 1),
+                        "window_s": round(event.window_s, 1),
                         "chain_used_before": chain_before,
                         "chain_used_after": 0,
-                        "had_goal_text": bool(self._goal_text),
-                        "question_was_pending": question_was_pending,
+                        "had_goal_text": event.had_goal_text,
+                        "question_was_pending": event.question_was_pending,
                     },
                 )
 
@@ -3170,32 +3149,35 @@ class Agent:
                     "goal_remaining_s": round(self.goal_remaining, 1),
                 },
             )
-        self._goal_question_tokens = {"prompt": 0, "completion": 0}
-        self._goal_question_pending = True
+        self._goal.begin_question()
         self.queue.add(text, kind="goal_question")
 
     async def _goal_handle_answer(self) -> None:
         """Parse the answer and either continue or stop.
 
+        The decision is GoalWindow.resolve (pure); this method is its effect
+        half - the notification, the log, the history surgery and the queue.
         The log is the rollout's evidence, so the three shapes that used to
         collapse into "next is empty" are recorded separately: a parse failure,
         an answer with no step, and an answer that carried tool calls. A high
         rate of any one of them is the evidence for adding a retry (work order
         section 4 step 3), and they need different fixes.
         """
-        self._goal_answer_pending = False
         answer_text, carried_tools = self._goal_last_answer()
-        answer = goal_rules.parse_answer(answer_text)
-        proceed = goal_rules.can_progress(answer)
-        step = goal_rules.next_step(answer)
-        tokens = dict(self._goal_question_tokens)
-        if carried_tools:
-            # A tool call means the model kept working instead of answering;
-            # the pair stays (it is part of that work) and the run continues.
-            proceed, step = True, ""
-        if not proceed:
-            waiting = goal_rules.waiting_on(answer)
-            detail = f" (waiting on: {', '.join(waiting)})" if waiting else ""
+        tokens = self._goal.question_tokens
+        unblocked, blocked, has_record = self._goal_ticket_counts()
+        decision = self._goal.resolve(
+            answer_text,
+            carried_tools,
+            has_record=has_record,
+            active=self._goal.active,
+        )
+        if decision.action == "stop":
+            detail = (
+                f" (waiting on: {', '.join(decision.waiting)})"
+                if decision.waiting
+                else ""
+            )
             await self.emit(
                 AgentEvent.NOTIFICATION,
                 {
@@ -3208,17 +3190,17 @@ class Agent:
                     "goal_idle",
                     {
                         "decision": "stop",
-                        "parse_ok": answer is not None,
-                        "carried_tools": carried_tools,
-                        "waiting_on_user": waiting,
+                        "parse_ok": decision.parse_ok,
+                        "carried_tools": decision.carried_tools,
+                        "waiting_on_user": decision.waiting,
                         "answer": answer_text,
                         "question_prompt_tokens": tokens["prompt"],
                         "question_completion_tokens": tokens["completion"],
-                        "goal_remaining_s": round(self.goal_remaining, 1),
+                        "goal_remaining_s": round(self._goal.remaining, 1),
                     },
                 )
             return  # the pair stays in history
-        if not self.goal_active:
+        if decision.action == "cancelled":
             # /grind off or clear (or the deadline) landed while the answer
             # was being handled: a cancelled window must not start a goal
             # turn. The flags are already cleared by stop_goal/_expire_goal;
@@ -3229,39 +3211,27 @@ class Agent:
                     {"decision": "cancelled", "goal_remaining_s": 0.0},
                 )
             return
-        if not carried_tools:
+        if not decision.carried_tools:
             # A tool call means the model kept working instead of answering;
             # the pair is part of that work and stays in history.
             self._goal_delete_pair()
-        unblocked, blocked, has_record = self._goal_ticket_counts()
-        text = goal_rules.goal_item(self._goal_text, step, has_record)
-        if step:
-            source = "step"
-        elif has_record:
-            source = "record"
-        else:
-            source = "continue_hint"
-        if not text:
-            text = AUTO_CONTEXT_CONTINUE_HINT
-        # Remember what the harness put in the transcript: the wrap-up quotes
-        # this line when it writes h., and the detector needs to know it.
-        self._goal_last_item = text
+        text = decision.item
         if is_debug_enabled():
             log_tps_event(
                 "goal_idle",
                 {
                     "decision": "continue",
-                    "parse_ok": answer is not None,
-                    "carried_tools": carried_tools,
-                    "next": step,
-                    "source": source,
+                    "parse_ok": decision.parse_ok,
+                    "carried_tools": decision.carried_tools,
+                    "next": decision.step,
+                    "source": decision.source,
                     "item": text,
                     "unblocked": unblocked,
                     "blocked": blocked,
                     "has_record": has_record,
                     "question_prompt_tokens": tokens["prompt"],
                     "question_completion_tokens": tokens["completion"],
-                    "goal_remaining_s": round(self.goal_remaining, 1),
+                    "goal_remaining_s": round(self._goal.remaining, 1),
                 },
             )
         self.queue.add(text, kind="goal")
@@ -3278,10 +3248,8 @@ class Agent:
         turn end and the window would stop silently, which is the failure the
         window exists to prevent.
         """
-        if self._goal_question_pending:
-            self._goal_question_pending = False
-            self._goal_answer_pending = True
-        if self._goal_answer_pending:
+        self._goal.on_question_turn_end()
+        if self._goal.answer_pending:
             await self._goal_handle_answer()
             return
         await self._goal_ask()
@@ -4202,856 +4170,19 @@ class Agent:
         reasoning_effort: str | None = None,
         model_override: str | None = None,
     ) -> None:
-        """Execute one LLM turn (may include multiple tool call rounds).
+        """Run one LLM turn - the loop itself lives in agent13/turn.py.
 
-        A turn continues until the LLM responds without tool calls.
-        Uses streaming for all phases to capture reasoning tokens.
-
-        Args:
-            _polite_acquired: Whether the polite lock was acquired by run().
-                If True, the lock is released after each LLM stream (before
-                tool execution) and re-acquired before the next stream. This
-                frees the GPU for other agents during long-running tools.
-            reasoning_effort: Optional reasoning_effort request parameter for
-                USER turns. System turns (wrap-up, compaction, goal questions)
-                omit it - their callers pass nothing and the default None
-                sends no parameter.
-            model_override: Optional model name for THIS turn's calls (a
-                resolved `?` variant, eg "...:nothink"). None = self.model.
-                The variant carries its own template, so reasoning_effort is
-                None whenever this is set.
+        Kept as a method because it is the seam the tests drive and patch
+        (``agent._llm_turn``) and because all four callers are Agent methods.
         """
-        self._jit_repair_loaded_turn()
-        if is_debug_enabled():
-            log_tps_event("agent_llm_turn_start", {"note": "Starting new LLM turn"})
-        # Bound OUTSIDE the try, and outside the attempt loop below (which
-        # resets them per attempt), for two reasons: the error handler asks
-        # "did THIS attempt emit anything?" - it must be answerable even when
-        # the failure landed before the loop reset them - and the retry budget
-        # must survive a retry, while the per-attempt state must not.
-        content = ""
-        reasoning = ""
-        tool_calls = None
-        _started_tool_ids: set = set()
-        _api_retries = 0
-        while self._running:
-            try:
-                # Polite mode: acquire the lock before each LLM stream (GPU).
-                # On the first iteration, run() already acquired it, so
-                # is_held() is True and we skip. On subsequent iterations
-                # (after tool execution), we re-acquire here.
-                if _polite_acquired and self.polite_lock is not None:
-                    if not self.polite_lock.is_held():
-                        await self._acquire_polite(resume_status=AgentStatus.WAITING)
+        from agent13.turn import Turn
 
-                # Stream response, capturing reasoning and tool calls.
-                #
-                # Empty-stream retry: after a long pause the pooled HTTP
-                # connection has gone stale (the server's keep-alive timeout
-                # elapsed while we were idle), so the stream can end with
-                # zero bytes. For a streaming request that is
-                # indistinguishable from an empty completion - no exception
-                # is raised - so we detect "nothing came back" and re-issue
-                # on a fresh connection.
-                _empty_retries = 0
-                while True:
-                    content = ""
-                    reasoning = ""
-                    tool_calls = None
-                    # Terminal finish_reason for this stream attempt (the
-                    # degeneration guard's cap-hit signal). Reset per retry:
-                    # a stale value from an empty-stream attempt must not
-                    # classify the next attempt's end.
-                    _finish_reason = None
-                    # Tool-call ids we've already emitted TOOL_CALL_STARTED for, so
-                    # the early "name known" signal fires exactly once per tool call.
-                    _started_tool_ids: set = set()
-                    # Silent-stream detection: providers that buffer whole tool
-                    # calls (e.g. mlx-lm) stream nothing visible while generating
-                    # them - only payload-less keep-alive chunks. Track the last
-                    # time a visible token arrived so a long silence can be
-                    # reported to the UI as "a tool call is likely being prepared".
-                    # None until the first chunk arrives: prompt-processing time
-                    # (request sent -> first chunk) is normal waiting, not silence.
-                    _last_visible_t: float | None = None
-                    _pending_emitted = False
-
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_stream_start",
-                            {"note": "Starting _stream_and_emit"},
-                        )
-
-                    # Track first tokens for status transitions
-                    _first_reasoning = True
-                    _first_content = True
-
-                    # Record context size at stream start so the safe point can
-                    # estimate the true current context (prompt_tokens alone is
-                    # stale - it predates the tool results added after this call).
-                    self._context_gauge.record_stream_start(len(self.messages))
-
-                    # Stream via _stream_and_emit which handles STREAM_START
-                    # and TOKEN_USAGE centrally (DRY).
-                    async for event_type, data in self._stream_and_emit(
-                        self.messages,
-                        source="assistant",
-                        reasoning_effort=reasoning_effort,
-                        model_override=model_override,
-                    ):
-                        if event_type == "content":
-                            content += data
-                            _last_visible_t = time.time()
-                            # Visible tokens are flowing: re-arm the silent-stream
-                            # signal. A placeholder shown during an earlier silence
-                            # was a false alarm (slow start / pre-thinking gap),
-                            # but a LATER silence in the same stream (e.g.
-                            # thinking -> buffered tool call) must signal again.
-                            _pending_emitted = False
-                            # Transition to PROCESSING on first content token
-                            if _first_content:
-                                _first_content = False
-                                await self._set_status(AgentStatus.PROCESSING)
-                            await self.emit(
-                                AgentEvent.ASSISTANT_TOKEN,
-                                {
-                                    "text": data,
-                                },
-                            )
-                        elif event_type == "reasoning":
-                            reasoning += data
-                            _last_visible_t = time.time()
-                            # Re-arm the silent-stream signal (same as content).
-                            _pending_emitted = False
-                            # Transition to THINKING on first reasoning token
-                            if _first_reasoning and data.strip():
-                                _first_reasoning = False
-                                await self._set_status(AgentStatus.THINKING)
-                            await self.emit(
-                                AgentEvent.ASSISTANT_REASONING,
-                                {
-                                    "text": data,
-                                },
-                            )
-                        elif event_type == "keepalive":
-                            # Payload-less chunk: the stream is alive but the
-                            # server is suppressing output. The first chunk only
-                            # starts the clock (generation has begun); silence
-                            # AFTER it means the model is almost certainly
-                            # generating a (buffered) tool call - tell the UI so
-                            # the user isn't left staring at nothing.
-                            if _last_visible_t is None:
-                                _last_visible_t = time.time()
-                                continue
-                            _silent_for = time.time() - _last_visible_t
-                            if (
-                                not _pending_emitted
-                                and _silent_for > TOOL_CALL_PENDING_SILENCE
-                            ):
-                                _pending_emitted = True
-                                if is_debug_enabled():
-                                    log_tps_event(
-                                        "agent_tool_call_pending",
-                                        {
-                                            "silent_for": round(_silent_for, 1),
-                                            "note": "stream alive, no visible tokens - "
-                                            "provider likely buffering a tool call",
-                                        },
-                                    )
-                                await self.emit(AgentEvent.TOOL_CALL_PENDING, {})
-                        elif event_type == "tool_call":
-                            # Early signal: the model has committed to a tool (name
-                            # known) but its arguments are still streaming. Emit once
-                            # per tool-call id so the UI can show the tool name
-                            # immediately instead of waiting for the full argument
-                            # stream to finish (which can be long — e.g. a big
-                            # write_file whose file content IS the arguments).
-                            tc_id = data.get("id")
-                            if tc_id is not None and tc_id not in _started_tool_ids:
-                                _started_tool_ids.add(tc_id)
-                                # The name is now known - any TOOL_CALL_PENDING
-                                # placeholder is superseded by the named widget.
-                                _pending_emitted = True
-                                if is_debug_enabled():
-                                    log_tps_event(
-                                        "agent_tool_call_started",
-                                        {
-                                            "name": data.get("name", ""),
-                                            "id": tc_id,
-                                            "note": "name known, args still streaming",
-                                        },
-                                    )
-                                await self.emit(
-                                    AgentEvent.TOOL_CALL_STARTED,
-                                    {"name": data.get("name", ""), "id": tc_id},
-                                )
-                        elif event_type == "tool_calls_complete":
-                            tool_calls = data["tool_calls"]
-                            # Transition to TOOLING state when tools are about to execute
-                            await self._set_status(AgentStatus.TOOLING)
-                            if is_debug_enabled():
-                                log_tps_event(
-                                    "agent_tool_calls_complete",
-                                    {
-                                        "tool_count": len(tool_calls),
-                                        "tool_names": [
-                                            tc.get("name") for tc in tool_calls
-                                        ],
-                                    },
-                                )
-                        elif event_type == "finish":
-                            # Terminal finish_reason (from llm.py's
-                            # choices-bearing terminal chunk - the usage-only
-                            # chunk has empty choices). Missing = no signal;
-                            # the guard stays conservative.
-                            _finish_reason = data.get("finish_reason")
-                    # Non-empty stream: break out of the retry loop.
-                    if content or reasoning or tool_calls is not None:
-                        break
-
-                    # Empty stream: stale pooled connection (or a genuinely
-                    # empty completion). Re-issue on a fresh connection.
-                    if _empty_retries < _MAX_EMPTY_STREAM_RETRIES and self._running:
-                        _empty_retries += 1
-                        if is_debug_enabled():
-                            log_tps_event(
-                                "agent_empty_stream_retry",
-                                {
-                                    "attempt": _empty_retries,
-                                    "note": "stream ended with zero bytes - "
-                                    "retrying on a fresh connection",
-                                },
-                            )
-                        await self.emit(
-                            AgentEvent.NOTIFICATION,
-                            {
-                                "message": (
-                                    "Empty response from the model - retrying "
-                                    "on a fresh connection"
-                                ),
-                                "level": "info",
-                            },
-                        )
-                        await self._close_llm_connections()
-                        # First retry is immediate (a fresh connection is
-                        # the fix); delay the second so we don't hammer a
-                        # struggling backend.
-                        if _empty_retries > 1:
-                            await asyncio.sleep(_EMPTY_STREAM_RETRY_BACKOFF)
-                        continue
-
-                    # Retries exhausted: surface the empty response and
-                    # leave the turn recoverable via /resume (the history
-                    # may be dangling on a tool result).
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_empty_stream_exhausted",
-                            {
-                                "retries": _empty_retries,
-                                "note": "stream kept coming back empty - "
-                                "turn paused, use /resume to retry",
-                            },
-                        )
-                    retries_note = (
-                        f" after {_empty_retries} retries" if _empty_retries else ""
-                    )
-                    await self.emit(
-                        AgentEvent.NOTIFICATION,
-                        {
-                            "message": (
-                                "The model returned an empty response"
-                                f"{retries_note} - turn paused, "
-                                "use /resume to retry"
-                            ),
-                            "level": "warning",
-                        },
-                    )
-                    self.mark_incomplete_turn(True)
-                    break
-
-                # Polite mode: release the lock after streaming completes.
-                # The GPU is no longer needed — tool execution (if any) runs
-                # without the lock so other agents can use the GPU. If there
-                # are no tool calls, we break below and the lock is already
-                # free for the next agent.
-                if _polite_acquired and self.polite_lock is not None:
-                    if self.polite_lock.is_held():
-                        self.polite_lock.release()
-
-                # Handle tool calls if present
-                if tool_calls:
-                    # A tool-calls round is a clean completion: it breaks the
-                    # consecutive-degenerate-ends streak (plan decision 3).
-                    self._degenerate_streak = 0
-                    # If a restart just happened, this is what it did first.
-                    # The parsed calls are in hand here, which is why the
-                    # probe hangs off this site.
-                    self._probe_first_actions(tool_calls)
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_tool_calls_detected",
-                            {
-                                "tool_count": len(tool_calls),
-                                "content_length": len(content),
-                                "reasoning_length": len(reasoning),
-                                "note": "NO ASSISTANT_COMPLETE will be emitted - loop will continue",
-                            },
-                        )
-                    # Add assistant message with tool calls to history
-                    # Include reasoning for within-turn continuity
-                    # Sanitize tool call arguments before storage — streaming
-                    # may accumulate malformed JSON (truncated, bad escapes)
-                    # which poisons every subsequent API call with 500s.
-                    msg = {
-                        "role": "assistant",
-                        "content": content,
-                        "tool_calls": [
-                            {
-                                "id": tc["id"],
-                                "type": "function",
-                                "function": {
-                                    "name": tc["name"],
-                                    "arguments": _sanitize_json_args(
-                                        tc["name"], tc["arguments"]
-                                    ),
-                                },
-                            }
-                            for tc in tool_calls
-                        ],
-                    }
-                    if reasoning:
-                        msg["reasoning_content"] = reasoning
-                    self.messages.append(msg)
-
-                    # Execute each tool call
-                    # seq: 1-based number of the call within the current user
-                    # turn (continues across the turn's LLM iterations),
-                    # carried in the TOOL_CALL and TOOL_RESULT payloads so the
-                    # UIs can pair a result with its call when a batch's
-                    # results render after all its calls.
-                    for tc in tool_calls:
-                        self._turn_tool_seq += 1
-                        seq = self._turn_tool_seq
-                        # Check if stop requested - exit tool loop immediately
-                        if not self._running:
-                            break
-
-                        # Note: we do NOT check for interrupts inside the tool
-                        # loop. All tools in the batch must complete before we
-                        # check for interrupts at a natural boundary (after all
-                        # tool results are in). This ensures API message validity
-                        # (all tool_calls must have matching tool results).
-                        #
-                        # Known limitation: if the user presses Escape during
-                        # tool execution, CancelledError propagates out of
-                        # _execute_tool_async() but the underlying thread (for
-                        # sync tools) or subprocess (for command tool) continues
-                        # running in the background. Python threads cannot be
-                        # killed. The tool result is discarded when the queue item
-                        # is completed, but side effects (file writes, subprocess
-                        # output) are not rolled back. Future fix: track
-                        # subprocess PIDs and SIGTERM on interrupt.
-
-                        name = tc["name"]
-                        args_str = tc["arguments"]
-
-                        # Parse arguments with better error handling
-                        try:
-                            arguments = json.loads(args_str) if args_str else {}
-                        except json.JSONDecodeError as e:
-                            log_error(
-                                e,
-                                {
-                                    "context": "tool_args_parse",
-                                    "name": name,
-                                    "arguments": args_str[:200] if args_str else "",
-                                },
-                            )
-                            # Use empty dict and let the tool handle missing args
-                            arguments = {}
-                        # Emit tool call BEFORE execution so UI can show it immediately
-                        log_tool_call(name, arguments)
-                        await self.emit(
-                            AgentEvent.TOOL_CALL,
-                            {
-                                "name": name,
-                                "arguments": arguments,
-                                "seq": seq,
-                            },
-                        )
-
-                        # Execute the tool
-                        result = await self._execute_tool_async(name, arguments)
-
-                        # Extract display text (TUI/stats expect str, not ToolResult)
-                        display_text = (
-                            result.text if isinstance(result, ToolResult) else result
-                        )
-
-                        # Record tool statistics
-                        self.tool_stats.record(name, arguments, display_text)
-
-                        # Emit result
-                        log_tool_result(name, display_text)
-                        await self.emit(
-                            AgentEvent.TOOL_RESULT,
-                            {
-                                "name": name,
-                                "result": display_text,
-                                "seq": seq,
-                            },
-                        )
-
-                        # Add tool result to messages (handles vision routing)
-                        tool_msg, extra_msgs = await self._build_tool_result_content(
-                            result, name, tc["id"]
-                        )
-                        self.messages.append(tool_msg)
-                        for msg in extra_msgs:
-                            self.messages.append(msg)
-
-                    # Safe pause point - check if pause requested.
-                    # Mid-turn resume: the loop continues to the next LLM
-                    # call below, so report WAITING rather than IDLE.
-                    await self._wait_if_paused(resume_status=AgentStatus.WAITING)
-
-                    # Check for interrupt messages at natural boundary
-                    # (after all tool results are in, before next LLM call)
-                    # Inject interrupt into current turn to preserve KV cache
-                    if self.queue.has_interrupt:
-                        interrupt_items = self.queue.pop_interrupt_items()
-
-                        # Log the interruption
-                        log_queue_interrupt(
-                            self.queue.current.id if self.queue.current else None
-                        )
-
-                        # Inject a fake assistant+user pair for each interrupt.
-                        # The fake assistant preserves the role sequence so the
-                        # LLM backend's LCP/KV-cache still sees a valid prefix
-                        # (assistant→user instead of bare user mid-turn).
-                        for item in interrupt_items:
-                            self.messages.append(
-                                {
-                                    "role": "assistant",
-                                    "content": "[Interrupted]",
-                                    "interrupt": True,
-                                }
-                            )
-                            self.messages.append(
-                                {
-                                    "role": "user",
-                                    "content": item.text,
-                                    "interrupt": True,
-                                }
-                            )
-                            # Notify UI that message was injected mid-turn
-                            await self.emit(
-                                AgentEvent.INTERRUPT_INJECTED,
-                                {
-                                    "text": item.text,
-                                    "item_id": item.id,
-                                },
-                            )
-
-                        # Stay in turn - continue to next LLM call with the
-                        # injected message in context. This preserves the KV
-                        # cache because reasoning tokens are not stripped.
-                        continue
-
-                    # Refresh the model's clock at the same boundary. Not a
-                    # queue item: a queued nudge would become its own turn if
-                    # the agent went idle first, and it would race the steer
-                    # above for the last word before the LLM call.
-                    if self._datetime_nudge_due():
-                        self._inject_datetime_nudge()
-
-                    # Auto-context threshold check at safe point.
-                    # Use the estimated CURRENT context (prompt_tokens is stale
-                    # here - it predates the tool results just added). If over
-                    # the threshold, run the configured action (compact, or
-                    # report-and-compact) and either chain-restart or go idle;
-                    # action=none pauses so the user can intervene.
-                    estimated_context = self._estimate_current_context_tokens()
-                    # Publish the live context estimate so the UI can show it
-                    # (with a "~") until the next LLM call reports the grounded
-                    # count via TOKEN_USAGE.
-                    await self.emit(
-                        AgentEvent.CONTEXT_ESTIMATE,
-                        {"estimated_tokens": estimated_context},
-                    )
-                    if self._should_check_threshold(estimated_context):
-                        action = await self._handle_threshold_check(estimated_context)
-                        if action == "break":
-                            break
-                        if action == "pause_wait":
-                            # Mid-turn resume: the loop continues to the next
-                            # LLM call, so report WAITING rather than IDLE.
-                            await self._wait_if_paused(
-                                resume_status=AgentStatus.WAITING
-                            )
-                            continue
-
-                    # Continue loop for next LLM call
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_loop_continue",
-                            {
-                                "note": "Continuing to next LLM call after tool execution",
-                            },
-                        )
-                    # Transition back to WAITING for next LLM call
-                    await self._set_status(AgentStatus.WAITING)
-                    continue
-
-                # Tool calls the model wrote into its REASONING field instead
-                # of the standard tool_calls (the Qwen workaround). Gated,
-                # because the heuristic can turn a model merely DISCUSSING a
-                # tool into a real call - the misfire we caught executed
-                # `command` with no arguments at all.
-                #
-                # EXECUTING is strictly opt-in: only the exact value
-                # "execute" runs anything, so an unrecognised value can never
-                # fall through to the dangerous end of the switch.
-                #   off     - do not even scan
-                #   notify  - say so, but never execute. Falls through as a
-                #             normal stop: nothing ran, so there is no tool
-                #             round to continue.
-                #   execute - detect, strip and run them
-                mode = self.tool_calls_in_reasoning
-                scanning = mode in ("notify", "execute")
-                executing = mode == "execute"
-                reasoning_tool_calls = (
-                    detect_tool_calls_in_reasoning(reasoning) if scanning else None
-                )
-
-                if reasoning_tool_calls and not executing:
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_tool_calls_in_reasoning_detected",
-                            {
-                                "tool_count": len(reasoning_tool_calls),
-                                "tool_names": [
-                                    tc.get("name") for tc in reasoning_tool_calls
-                                ],
-                                "mode": "notify",
-                            },
-                        )
-                    names = ", ".join(str(tc.get("name")) for tc in reasoning_tool_calls)
-                    await self.emit(
-                        AgentEvent.NOTIFICATION,
-                        {
-                            "message": (
-                                f"\u26a0\ufe0f  Tool calls in reasoning field: {names} "
-                                "- NOT executing (/tool-calls-in-reasoning execute "
-                                "to run them)"
-                            ),
-                            "duration": REASONING_TOOL_CALL_NOTIFICATION_DURATION,
-                            "level": "warning",
-                        },
-                    )
-                    # Report only: leave it as a normal stop with no tool round.
-                    reasoning_tool_calls = None
-
-                if reasoning_tool_calls:
-                    # Same streak reset as the structured tool-calls branch:
-                    # this is also a tool round (the Qwen workaround path).
-                    self._degenerate_streak = 0
-                    # Tool calls detected in reasoning - handle them
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_tool_calls_in_reasoning_detected",
-                            {
-                                "tool_count": len(reasoning_tool_calls),
-                                "tool_names": [
-                                    tc.get("name") for tc in reasoning_tool_calls
-                                ],
-                            },
-                        )
-
-                    # Show notification about this issue
-                    notification_message = (
-                        "⚠️  Tool calls detected in reasoning field. "
-                        "This model sometimes places tool calls in reasoning instead of "
-                        "using the standard format. Executing detected tools."
-                    )
-                    await self.emit(
-                        AgentEvent.NOTIFICATION,
-                        {
-                            "message": notification_message,
-                            "duration": REASONING_TOOL_CALL_NOTIFICATION_DURATION,
-                            "level": "warning",
-                        },
-                    )
-
-                    # Clean reasoning content by removing tool call information
-                    # This prevents confusion in subsequent LLM calls
-                    clean_reasoning = reasoning
-                    for tc in reasoning_tool_calls:
-                        # Remove tool call patterns from reasoning
-                        # Remove common tool call patterns
-                        patterns = [
-                            r"<tool_call>.*?</tool_call>",
-                            r"<arg_key>.*?</arg_key>",
-                            r"\"tool\":\s*\"[^\"]+\"",
-                            r"\"function\":\s*\"[^\"]+\"",
-                        ]
-                        for pattern in patterns:
-                            clean_reasoning = re.sub(
-                                pattern,
-                                "",
-                                clean_reasoning,
-                                flags=re.DOTALL | re.IGNORECASE,
-                            )
-                    clean_reasoning = clean_reasoning.strip()
-
-                    # Add assistant message with cleaned reasoning and tool calls
-                    self.messages.append(
-                        {
-                            "role": "assistant",
-                            "content": content,
-                            "tool_calls": [
-                                {
-                                    "id": f"tc_reasoning_{i}",
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc["name"],
-                                        "arguments": json.dumps(tc["arguments"]),
-                                    },
-                                }
-                                for i, tc in enumerate(reasoning_tool_calls)
-                            ],
-                        }
-                    )
-
-                    if clean_reasoning:
-                        # Notify about extracted reasoning instead of adding synthetic message
-                        await self.emit(
-                            AgentEvent.NOTIFICATION,
-                            {
-                                "message": f"Extracted reasoning from tool call: {clean_reasoning[:200]}{'...' if len(clean_reasoning) > 200 else ''}",
-                                "duration": 10.0,
-                                "level": "info",
-                            },
-                        )
-
-                    # Transition to TOOLING state
-                    await self._set_status(AgentStatus.TOOLING)
-
-                    # Execute each detected tool call (i stays for the
-                    # tc_reasoning_{i} ids; seq is the per-turn number)
-                    for i, tc in enumerate(reasoning_tool_calls):
-                        self._turn_tool_seq += 1
-                        seq = self._turn_tool_seq
-                        name = tc["name"]
-                        arguments = tc["arguments"]
-
-                        # Emit tool call event
-                        log_tool_call(name, arguments)
-                        await self.emit(
-                            AgentEvent.TOOL_CALL,
-                            {
-                                "name": name,
-                                "arguments": arguments,
-                                "seq": seq,
-                            },
-                        )
-
-                        # Execute the tool
-                        result = await self._execute_tool_async(name, arguments)
-
-                        # Extract display text (TUI/stats expect str, not ToolResult)
-                        display_text = (
-                            result.text if isinstance(result, ToolResult) else result
-                        )
-
-                        # Record tool statistics
-                        self.tool_stats.record(name, arguments, display_text)
-
-                        # Emit result
-                        log_tool_result(name, display_text)
-                        await self.emit(
-                            AgentEvent.TOOL_RESULT,
-                            {
-                                "name": name,
-                                "result": display_text,
-                                "seq": seq,
-                            },
-                        )
-
-                        # Add tool result to messages (handles vision routing)
-                        tool_msg, extra_msgs = await self._build_tool_result_content(
-                            result, name, f"tc_reasoning_{i}"
-                        )
-                        self.messages.append(tool_msg)
-                        for msg in extra_msgs:
-                            self.messages.append(msg)
-
-                    # Continue loop for next LLM call
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_loop_continue",
-                            {
-                                "note": "Continuing after handling reasoning tool calls",
-                            },
-                        )
-                    await self._set_status(AgentStatus.WAITING)
-                    continue
-
-                # Degeneration guard: classify the no-tool-calls stream end
-                # (cap-hit or whitespace wall). "none" falls through to the
-                # normal append below; "nudge"/"stop" hand the appends over
-                # to _apply_degenerate_outcome (keep-or-drop + injected
-                # nudge, or snapshot + incomplete marker) and its return
-                # value drives the loop.
-                decision = self._classify_degenerate_end(
-                    content, reasoning, _finish_reason
-                )
-                if decision != "none":
-                    keep_going = await self._apply_degenerate_outcome(
-                        decision, content, reasoning, _finish_reason
-                    )
-                    if keep_going:
-                        # Nudged: loop continues - the next LLM call rides
-                        # the warm KV prefix (partial + nudge in history).
-                        continue
-                    # Stop: turn given up (the apply set the incomplete-turn
-                    # marker; /resume retries it from the history tail).
-                    break
-
-                # No tool calls - add final response to history
-                # Always include reasoning for within-turn continuity; stripping
-                # happens between turns via _strip_reasoning_from_messages()
-                # only when remove_reasoning is enabled.
-                if content or reasoning:
-                    append_assistant_message(self.messages, content, reasoning)
-                    log_assistant_response(content, reasoning if reasoning else None)
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_assistant_complete",
-                            {
-                                "content_length": len(content),
-                                "reasoning_length": len(reasoning) if reasoning else 0,
-                                "note": "ASSISTANT_COMPLETE will be emitted",
-                            },
-                        )
-                    await self.emit(
-                        AgentEvent.ASSISTANT_COMPLETE,
-                        {
-                            "text": content,
-                            "reasoning": reasoning,
-                        },
-                    )
-
-                # Images are NOT stripped here. Rewriting messages in place
-                # at turn end breaks the provider's prefix cache for every
-                # message after the oldest image, forcing a full re-prefill
-                # on the next request (measured: 415.9s first token vs a
-                # 6.8s warm median, to save 3.5% of context). Images are
-                # discarded wholesale by the history-replacement paths
-                # instead (compact_history, _mechanical_restart, journal
-                # compact), where the prefix changes by design and the
-                # re-prefill is paid regardless.
-
-                break
-
-            except Exception as e:
-                # Categorize the error for better user feedback
-                llm_error = categorize_error(e) if not isinstance(e, LLMError) else e
-                log_error(e, {"context": "llm_turn"})
-
-                # Did THIS attempt put anything in front of the user? Content
-                # already shown cannot be un-shown, so a re-issue would append
-                # a second answer underneath a partial one. A started tool call
-                # counts too: its widget is already in the chat.
-                emitted = bool(
-                    content or reasoning or tool_calls or _started_tool_ids
-                )
-
-                # A TRANSIENT refusal is retried, not turned into a normal turn
-                # end. Re-entering the turn loop re-issues the SAME request
-                # with the SAME history; tool execution lives after the stream
-                # and is driven by the per-attempt `tool_calls`, so nothing
-                # re-runs. Only safe while this attempt emitted nothing.
-                if (
-                    not emitted
-                    and _api_retries < _MAX_API_RETRIES
-                    and self._running
-                    and is_transient_backend_error(e)
-                ):
-                    _api_retries += 1
-                    delay = _API_RETRY_BACKOFF[
-                        min(_api_retries, len(_API_RETRY_BACKOFF)) - 1
-                    ]
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_api_retry",
-                            {
-                                "attempt": _api_retries,
-                                "max": _MAX_API_RETRIES,
-                                "error_type": llm_error.error_type,
-                                "status": getattr(e, "status_code", None),
-                                "delay": delay,
-                            },
-                        )
-                    # Say so out loud: the wait can be 45s, and a session that
-                    # looks hung is what this whole change is about.
-                    await self.emit(
-                        AgentEvent.NOTIFICATION,
-                        {
-                            "message": (
-                                f"Backend error ({llm_error.error_type}) - "
-                                f"retrying in {delay}s "
-                                f"(attempt {_api_retries}/{_MAX_API_RETRIES})"
-                            ),
-                            "level": "warning",
-                        },
-                    )
-                    # Interruptible: ESC cancels the task, and /stop clears
-                    # _running, which the loop head then honours.
-                    await asyncio.sleep(delay)
-                    continue
-
-                await self.emit(
-                    AgentEvent.ERROR,
-                    {
-                        "message": str(llm_error),
-                        "error_type": llm_error.error_type,
-                        "exception": e,
-                    },
-                )
-
-                # PARK instead of ending the turn as if it had completed. Two
-                # shapes land here: retries exhausted or output already
-                # delivered (transient), and the SDK's mid-stream APIError,
-                # which the backend says must not be replayed at all. This is
-                # the empty-stream exhaustion path's shape, and it converges on
-                # the same /resume machinery: the dangling user message stays
-                # in history and the resume re-runs the turn from it.
-                if is_transient_backend_error(e) or is_unrecoverable_stream_error(e):
-                    if is_debug_enabled():
-                        log_tps_event(
-                            "agent_api_error_parked",
-                            {
-                                "error_type": llm_error.error_type,
-                                "attempts": _api_retries,
-                                "emitted": emitted,
-                                "note": "turn paused, use /resume to retry",
-                            },
-                        )
-                    await self.emit(
-                        AgentEvent.NOTIFICATION,
-                        {
-                            "message": (
-                                f"Backend error ({llm_error.error_type}) - "
-                                "turn paused, use /resume to retry"
-                            ),
-                            "level": "warning",
-                        },
-                    )
-                    self.mark_incomplete_turn(True)
-
-                break
+        await Turn(
+            self,
+            _polite_acquired=_polite_acquired,
+            reasoning_effort=reasoning_effort,
+            model_override=model_override,
+        ).run()
 
     async def _set_status(self, status: AgentStatus) -> None:
         """Set the agent status and emit event if changed."""

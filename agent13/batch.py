@@ -60,7 +60,7 @@ async def run_batch(
         nonlocal work_started  # noqa: F824
         if event.event != AgentEvent.STATUS_CHANGE:
             return
-        status = event.data.get("status")
+        status = event.field("status")
         if on_status_change:
             await on_status_change(status)
         if status == "idle" and work_started:
@@ -93,8 +93,8 @@ async def run_batch(
     async def on_tool_call_event(event: AgentEventData):
         if event.event != AgentEvent.TOOL_CALL:
             return
-        name = event.data.get("name", "")
-        arguments = event.data.get("arguments", {})
+        name = event.field("name", "")
+        arguments = event.field("arguments", {})
         if on_tool_call:
             await on_tool_call(name, arguments)
 
@@ -102,7 +102,7 @@ async def run_batch(
     async def on_tool_result_event(event: AgentEventData):
         if event.event != AgentEvent.TOOL_RESULT:
             return
-        result = event.data.get("result", "")
+        result = event.field("result", "")
         if on_tool_result:
             await on_tool_result(result)
 

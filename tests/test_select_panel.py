@@ -500,3 +500,148 @@ class TestNarrowScreen:
         """
         panel = self._panel(40)
         assert panel.chrome_lines(30, 40) == panel.chrome_lines(30, 0) + 1
+
+
+class TestRecommendation:
+    """The ask-user tool's three new panel parameters (2026-12-15).
+
+    ``initial`` parks the cursor on the recommended option, ``ticked``
+    pre-selects (multi), ``recommend_text`` is the CHROME line that must
+    survive windowing - the one row that can never scroll away.
+    """
+
+    def test_initial_lands_the_cursor(self):
+        panel = _panel(
+            mode="single",
+            options=[Choice("a"), Choice("b"), Choice("c")],
+            initial=2,
+        )
+        assert panel.cursor == 2
+
+    def test_initial_defaults_to_zero(self):
+        assert _panel(initial=None).cursor == 0
+
+    def test_initial_is_clamped_into_the_domain(self):
+        # 3 options + Other + Cancel = 5 rows; anything beyond lands on Cancel.
+        panel = _panel(options=[Choice("a"), Choice("b"), Choice("c")], initial=99)
+        assert panel.cursor == panel.row_count - 1
+        assert _panel(initial=-5).cursor == 0
+
+    def test_ticked_preselects_and_ignores_out_of_range(self):
+        opts = [Choice("o%d" % i) for i in range(4)]
+        panel = _panel(mode="multi", options=opts, ticked=[0, 3, 9])
+        assert [o.selected for o in panel.options] == [True, False, False, True]
+
+    def test_ticked_does_not_mutate_the_callers_choices(self):
+        """as_choice COPIES - ticking the panel must not reach back."""
+        original = [Choice("a"), Choice("b")]
+        _panel(mode="multi", options=original, ticked=[0])
+        assert not any(o.selected for o in original)
+
+    def test_recommend_text_is_escaped(self):
+        """It comes from a model: '[bold]' in it must not paint the panel."""
+        panel = _panel(recommend_text="rec: a [bold]x[/bold]")
+        assert r"\[bold]" in panel.recommend_text
+
+    def test_render_puts_the_recommendation_above_the_hint(self):
+        panel = _panel(recommend_text="recommended: alpha")
+        lines = panel.render().split("\n")
+        rec = next(i for i, ln in enumerate(lines) if "recommended: alpha" in ln)
+        hint = next(i for i, ln in enumerate(lines) if "enter confirm" in ln)
+        assert rec < hint
+
+    def test_render_without_a_recommendation_is_unchanged(self):
+        assert "recommended" not in _panel().render()
+
+    def test_chrome_lines_counts_the_recommendation(self):
+        assert _panel(recommend_text="x" * 200).chrome_lines() == (
+            _panel().chrome_lines() + 1
+        )
+
+    def test_window_budget_accounts_for_it(self):
+        """The recommendation is chrome, not a row: the window shrinks by its
+        lines, and it is NEVER part of the windowed slice."""
+        panel = _panel(
+            options=[Choice("opt%d" % i) for i in range(19)],
+            recommend_text="recommended: opt3",
+            initial=3,
+        )
+        rows = panel._rows()
+        start, end = panel.window(len(rows), viewport=8, width=40)
+        assert start <= 3 < end, "the cursor's row is never dropped for budget"
+        assert "recommended: opt3" in panel.render(), "chrome survives windowing"
+
+
+class TestTypingInOther:
+    """The 2026-12-18 bug: j/k navigated while typing in Other."""
+
+    def test_jk_are_text_while_on_other(self):
+        panel = _panel(initial=2)  # 2 options + Other(2) + Cancel(3)
+        assert panel.on_other
+        for ch in ("j", "k", "a"):
+            panel.on_key(_Key(ch, ch))
+        assert panel.text == "jka"
+        assert panel.cursor == 2, "typing must not move the cursor"
+
+    def test_jk_still_navigate_off_other(self):
+        panel = _panel(initial=0)
+        panel.on_key(_Key("j", "j"))
+        assert panel.cursor == 1
+        panel.on_key(_Key("k", "k"))
+        assert panel.cursor == 0
+
+    def test_single_typing_in_other_clears_the_selection(self):
+        """The 2026-12-18 report: in single mode the pre-ticked recommendation
+        rode along with the Other text - typing in Other now clears the radio
+        so the panel SHOWS what will be sent."""
+        panel = _panel(
+            mode="single", options=[Choice("a"), Choice("b")],
+            ticked=[1], initial=1,
+        )
+        panel.cursor = panel.other_index
+        panel.type_char("n")
+        assert panel.text == "n"
+        assert not any(o.selected for o in panel.options)
+        assert panel.answer() == {"selected": None, "text": "n"}
+
+    def test_single_space_reatticks_after_clearing(self):
+        panel = _panel(
+            mode="single", options=[Choice("a"), Choice("b")], ticked=[1],
+        )
+        panel.cursor = panel.other_index
+        panel.type_char("n")
+        panel.cursor = 0
+        panel.toggle()
+        assert panel.options[0].selected
+        assert panel.answer() == {"selected": "a", "text": "n"}
+
+    def test_multi_typing_in_other_keeps_ticks(self):
+        """The 2026-11-29 pin, unaffected: ticks + text coexist in multi."""
+        panel = _panel(mode="multi", ticked=[0])
+        panel.cursor = panel.other_index
+        panel.type_char("x")
+        assert panel.options[0].selected
+        assert panel.answer() == {"selected": ["alpha"], "text": "x"}
+
+
+class TestMoreBelowCue:
+    """`▾ N more below (↓)` - the reservation shrinks the window; the painted
+    cue itself is integration-proven (render windows only when laid out)."""
+
+    def test_cue_reservation_shrinks_the_window(self):
+        panel = _panel(
+            options=[Choice("opt%d" % i) for i in range(19)],
+            allow_text=False,
+        )
+        total = len(panel._rows())
+        s1, e1 = panel.window(total, viewport=8, width=40)
+        s2, e2 = panel.window(total, viewport=8, width=40, cue=True)
+        assert e1 < total, "the list windows at viewport=8"
+        assert e2 <= e1, "the cue pass must not show more rows"
+        assert (s2, e2) < (s1, e1) or e2 < e1, (
+            "the cue pass must give up at least one row"
+        )
+
+    def test_no_reservation_when_everything_fits(self):
+        panel = _panel()  # 2 options + Other + Cancel = 4 rows
+        assert panel.window(4, viewport=40, width=40, cue=True) == (0, 4)

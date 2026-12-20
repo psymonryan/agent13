@@ -329,8 +329,7 @@ async def test_polite_off_ends_the_wait_and_runs_unlocked(
     assert coll.has(AgentEvent.POLITE_WAITING), "agent should be waiting"
 
     # /polite off while it waits.
-    result = execute_polite(agent, "off")
-    assert result.data["action"] == "disabled"
+    execute_polite(agent, "off")
     assert agent.polite_lock is None
 
     # The wait must END - and without the other agent ever releasing the lock.

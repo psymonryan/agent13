@@ -182,7 +182,10 @@ async def test_configure_opens_the_panel_instead_of_printing(isolated):
         rows = panel.render()
         assert "command" in rows
         assert "on (default)" in rows, "a row carries its state and its source"
-        assert "of 19)" in rows, "18 tools + Cancel do not fit: the panel windows"
+        assert f"of {panel.row_count})" in rows, (
+            "the tools do not fit: the panel windows (count derived, not "
+            "hardcoded - the built-in roster grows)"
+        )
         assert "↓ for Cancel" in rows, "the hint is how the user knows"
         assert "Other:" not in rows, (
             "a tool name cannot be invented - there is no free-text row"

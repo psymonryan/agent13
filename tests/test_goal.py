@@ -1273,9 +1273,14 @@ def make_tui(**kwargs):
 
 
 class TestStatusBar:
-    """The dur: segment gains a denominator while a window is armed, and the
-    numerator keeps the task clock's semantics (time since the last user
-    message, frozen at idle)."""
+    """The bar's time segment.
+
+    ``dur: H:MM`` is the task clock (time since the last user message, frozen
+    at idle). While a goal window is armed it is REPLACED by ``grn: -H:MM``,
+    the time LEFT in the window - the two answer different questions, and
+    showing one over the other as a fraction read as nonsense when a task had
+    been running longer than the window (`dur: 16:33/14:00`).
+    """
 
     @staticmethod
     def _right(tui):
@@ -1284,39 +1289,100 @@ class TestStatusBar:
         tui.update_status()
         return tui._status_right.values[-1]
 
+    @staticmethod
+    def _arm(tui, left_seconds):
+        """Arm a window whose remaining time formats exactly as asked.
+
+        ``format_window`` TRUNCATES to the minute, so a deadline of exactly
+        ``now + left`` already reads a minute short by the time the assertion
+        runs; the 30 s of slack absorbs that without changing the display.
+        """
+        tui.agent.set_goal(4 * 3600, "ship it")
+        tui.agent._goal_deadline = time.time() + left_seconds + 30
+
     def test_armed_with_no_task_yet(self):
         tui = make_tui()
-        tui.agent.set_goal(4 * 3600, "ship it")
-        assert "dur: 0:00/4:00" in self._right(tui)
+        self._arm(tui, 4 * 3600)
+        assert "grn: -4:00" in self._right(tui)
 
-    def test_armed_and_running(self):
+    def test_the_window_replaces_the_task_clock(self):
+        """The swap, with the screenshot's own numbers: 16:33 on task, 3:43
+        left in a 14:00 window - which used to render `dur: 16:33/14:00`."""
         tui = make_tui()
-        tui.agent.set_goal(4 * 3600, "ship it")
         tui.agent.task_clock.start()
-        tui.agent.task_clock._bank = 91.0
-        assert "dur: 0:01/4:00" in self._right(tui)
+        tui.agent.task_clock._bank = 16 * 3600 + 33 * 60
+        self._arm(tui, 3 * 3600 + 43 * 60)
+        right = self._right(tui)
+        assert "grn: -3:43" in right
+        assert "dur:" not in right, "the task clock is REPLACED, not joined"
+        assert "16:33" not in right
 
-    def test_armed_and_frozen(self):
+    def test_the_minus_is_the_direction(self):
         tui = make_tui()
-        tui.agent.set_goal(4 * 3600, "ship it")
-        tui.agent.task_clock.start()
-        tui.agent.task_clock._bank = 3.5 * 3600
-        tui.agent.task_clock.stop()
-        assert "dur: 3:30/4:00" in self._right(tui)
+        self._arm(tui, 60)
+        assert "grn: -0:01" in self._right(tui)
+        self._arm(tui, 0)  # a minute later
+        assert "grn: -0:00" in self._right(tui)
 
-    def test_expired_drops_the_denominator(self):
+    def test_expiry_brings_the_task_clock_back(self):
         tui = make_tui()
-        tui.agent.set_goal(4 * 3600, "ship it")
         tui.agent.task_clock.start()
         tui.agent.task_clock._bank = 14 * 60
+        tui.agent.set_goal(4 * 3600, "ship it")
         tui.agent._goal_deadline = time.time() - 1
         right = self._right(tui)
         assert "dur: 0:14" in right
-        assert "/" not in right.split("dur: ")[1].split(" |")[0]
+        assert "grn:" not in right
 
     def test_no_goal_and_no_task_shows_nothing(self):
         tui = make_tui()
-        assert "dur:" not in self._right(tui)
+        right = self._right(tui)
+        assert "dur:" not in right
+        assert "grn:" not in right
+
+    def test_the_tick_repaints_only_while_armed(self):
+        """The 1 Hz timer's callback - what makes the countdown move.
+
+        Without it the bar only repaints on agent activity, so an armed window
+        sat frozen while idle, paused, or with the spinner off.
+        """
+        tui = make_tui()
+        tui._status_left = _Bar()
+        tui._status_right = _Bar()
+
+        tui._tick_goal()  # no window armed: nothing to repaint
+        assert tui._status_right.values == []
+
+        self._arm(tui, 3 * 3600 + 43 * 60)
+        tui._tick_goal()
+        assert "grn: -3:43" in tui._status_right.values[-1]
+
+    def test_the_tick_repaints_once_after_expiry(self):
+        """The grn: -> dur: transition has no event of its own.
+
+        Found LIVE, not here: with the agent idle `_expire_goal` never runs
+        (it hangs off agent activity), so the tick was the only thing that
+        could repaint - and it stopped the moment the window closed, leaving
+        the last `grn: -0:00` on screen indefinitely.
+        """
+        tui = make_tui()
+        tui.agent.task_clock.start()
+        tui.agent.task_clock._bank = 14 * 60
+        tui._status_left = _Bar()
+        tui._status_right = _Bar()
+
+        self._arm(tui, 3 * 3600 + 30 * 60)
+        tui._tick_goal()
+        assert "grn: -3:30" in tui._status_right.values[-1]
+
+        tui.agent._goal_deadline = time.time() - 1  # the window closes
+        tui._tick_goal()
+        assert "dur: 0:14" in tui._status_right.values[-1]
+
+        # ...then it stops: ONE repaint, not one per second forever.
+        seen = len(tui._status_right.values)
+        tui._tick_goal()
+        assert len(tui._status_right.values) == seen
 
     def test_status_line_reports_the_window(self):
         from agent13.commands import execute_status

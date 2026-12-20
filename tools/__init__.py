@@ -22,6 +22,7 @@ import json
 import asyncio
 import inspect
 import importlib
+import types
 from dataclasses import dataclass, field
 from typing import get_type_hints, get_origin, get_args, Callable, Union
 
@@ -97,9 +98,13 @@ def _python_type_to_json_schema(python_type: type) -> dict:
         dict: {"type": "object"},
     }
 
-    # Handle Optional[X] which is Union[X, None]
+    # Handle Optional[X] / Union[X, None] - BOTH spellings: typing.Optional
+    # (get_origin -> typing.Union) and PEP 604 `X | None` (get_origin ->
+    # types.UnionType). Missing the second one made `dict | None` publish as
+    # {"type": "string"} - the ask_user bug of 2026-12-18, where the schema
+    # and the validator disagreed on the type and every call failed.
     origin = get_origin(python_type)
-    if origin is Union:
+    if origin is Union or origin is types.UnionType:
         args = get_args(python_type)
         # Find the non-None type and recurse
         for arg in args:
@@ -171,6 +176,7 @@ def tool(
     timeout: float | None = None,
     groups: list[str] | None = None,
     max_result_chars: int | None = None,
+    required: list[str] | None = None,
 ) -> Callable:
     """
     Decorator to register a function as a tool.
@@ -187,6 +193,10 @@ def tool(
                 (default: None = the global [tools] max_result_chars applies).
                 Over-cap results are spilled to a temp file; the model gets
                 head + marker + tail.
+        required: Extra parameter names to force into the schema's required
+                list. A parameter is only listed as required when it has no
+                default, so a tool whose parameters all default emits no
+                required key at all; pass the names that must be required.
 
     Extracts schema from type hints and docstring.
     """
@@ -215,7 +225,8 @@ def tool(
 
         # Build parameters schema
         properties = {}
-        required = []
+        required_params = list(required) if required else []
+        seen = set(required_params)
 
         for param_name, param in sig.parameters.items():
             if param_name == "return":
@@ -231,8 +242,9 @@ def tool(
             properties[param_name] = param_schema
 
             # Mark as required if no default value
-            if param.default is inspect.Parameter.empty:
-                required.append(param_name)
+            if param.default is inspect.Parameter.empty and param_name not in seen:
+                required_params.append(param_name)
+                seen.add(param_name)
 
         # Build the full schema
         schema = {
@@ -247,8 +259,8 @@ def tool(
             },
         }
 
-        if required:
-            schema["function"]["parameters"]["required"] = required
+        if required_params:
+            schema["function"]["parameters"]["required"] = required_params
 
         # Register in appropriate registry
         if is_async:
@@ -286,7 +298,7 @@ def _get_coercion_type(expected_type) -> type | None:
 
     # Handle Optional[X] which is Union[X, None]
     origin = get_origin(expected_type)
-    if origin is Union:
+    if origin is Union or origin is types.UnionType:
         args = get_args(expected_type)
         # Look for a coercible type in the union args
         for arg in args:

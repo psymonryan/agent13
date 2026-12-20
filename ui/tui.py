@@ -81,8 +81,7 @@ from agent13 import (
     SkillManager,
     skill_manager_ctx,
 )
-from agent13 import goal as goal_rules
-from agent13.status import ctx_alert_style
+from agent13.status_bar import StatusSnapshot, render_bar
 from agent13.durable_records import startup_focus
 from agent13.persistence import (
     load_context,
@@ -108,6 +107,7 @@ from agent13.sandbox import (
 from tools.security import (
     set_session_sandbox_mode,
 )
+from tools import ask_user as _ask_user_tool
 
 # Track if exit was triggered by Ctrl+C to show message after TUI closes
 _ctrl_c_pressed = False
@@ -1148,6 +1148,11 @@ class AgentTUI(App):
         if config.mcp_servers:
             self.agent.set_mcp_servers(config.mcp_servers)
 
+        # The ask-user tool's bridge: the tool awaits this callable, and it
+        # opens the selection panel. Registered before the first turn so the
+        # tool is answered by the TUI in every session.
+        _ask_user_tool.set_bridge(self._ask_user_bridge)
+
         # Enable polite mode if requested (--polite N)
         if polite_interval is not None:
             self.agent.set_polite(interval=polite_interval)
@@ -1700,14 +1705,14 @@ class AgentTUI(App):
         async def on_status_change(event: AgentEventData):
             if event.event != AgentEvent.STATUS_CHANGE:
                 return
-            status = event.data.get("status")
+            status = event.field("status")
             self.call_later(self._update_status, status)
 
         @self.agent.on_event
         async def on_item_started(event: AgentEventData):
             if event.event != AgentEvent.ITEM_STARTED:
                 return
-            text = event.data.get("text", "")
+            text = event.field("text", "")
             # Clear error state at start of new turn - if we get here, the agent
             # is healthy and processing a new item, so any previous error is stale
             self._error_state = False
@@ -1727,7 +1732,7 @@ class AgentTUI(App):
         async def on_interrupt_injected(event: AgentEventData):
             if event.event != AgentEvent.INTERRUPT_INJECTED:
                 return
-            text = event.data.get("text", "")
+            text = event.field("text", "")
             # Route through post_message → _token_queue so interrupt message
             # renders AFTER any pending tool results. This matches the fix
             # already applied to on_paused (see comment at line 1647).
@@ -1753,7 +1758,7 @@ class AgentTUI(App):
             if event.event != AgentEvent.ASSISTANT_REASONING:
                 return
             text = event.text or ""
-            source = event.data.get("source", "assistant")
+            source = event.field("source", "assistant")
             # Post reasoning tokens with is_reasoning flag and source
             self.post_message(
                 TokenMessage(
@@ -1782,25 +1787,25 @@ class AgentTUI(App):
         async def on_tool_call_started(event: AgentEventData):
             if event.event != AgentEvent.TOOL_CALL_STARTED:
                 return
-            name = event.data.get("name", "")
+            name = event.field("name", "")
             self.post_message(ToolCallStartedMessage(name))
 
         @self.agent.on_event
         async def on_tool_call(event: AgentEventData):
             if event.event != AgentEvent.TOOL_CALL:
                 return
-            name = event.data.get("name", "")
-            arguments = event.data.get("arguments", {})
-            seq = event.data.get("seq")
+            name = event.field("name", "")
+            arguments = event.field("arguments", {})
+            seq = event.field("seq")
             self.post_message(ToolCallMessage(name, arguments, seq))
 
         @self.agent.on_event
         async def on_tool_result(event: AgentEventData):
             if event.event != AgentEvent.TOOL_RESULT:
                 return
-            name = event.data.get("name", "")
-            result = event.data.get("result", "")
-            seq = event.data.get("seq")
+            name = event.field("name", "")
+            result = event.field("result", "")
+            seq = event.field("seq")
             # Post through message queue to preserve ordering with tool calls
             self.post_message(ToolResultMessage(name, result, seq))
 
@@ -1809,7 +1814,7 @@ class AgentTUI(App):
             if event.event != AgentEvent.ERROR:
                 return
             message = event.message or "Unknown error"
-            error_type = event.data.get("error_type", "unknown")
+            error_type = event.field("error_type", "unknown")
             if error_type == "cancelled":
                 # User-initiated interrupt (ESC) — not an error.
                 # The ESC feedback is already shown by _interrupt_agent_loop,
@@ -1824,21 +1829,21 @@ class AgentTUI(App):
         async def on_notification(event: AgentEventData):
             if event.event != AgentEvent.NOTIFICATION:
                 return
-            message = event.data.get("message", "")
-            duration = event.data.get("duration", 5.0)
-            level = event.data.get("level", "info")
+            message = event.field("message", "")
+            duration = event.field("duration", 5.0)
+            level = event.field("level", "info")
             self.post_message(NotificationMessage(message, duration, level))
 
         @self.agent.on_event
         async def on_journal_compact(event: AgentEventData):
             if event.event != AgentEvent.JOURNAL_COMPACT:
                 return
-            tokens_before = event.data.get("tokens_before", 0)
-            tokens_after = event.data.get("tokens_after", 0)
-            retrospective = event.data.get("retrospective", False)
-            mode = event.data.get("mode", "")
-            iteration = event.data.get("iteration")
-            total_turns = event.data.get("total_turns")
+            tokens_before = event.field("tokens_before", 0)
+            tokens_after = event.field("tokens_after", 0)
+            retrospective = event.field("retrospective", False)
+            mode = event.field("mode", "")
+            iteration = event.field("iteration")
+            total_turns = event.field("total_turns")
             # Show simple notification - summary was already streamed during reflection
             savings = tokens_before - tokens_after
             if mode == "all" and iteration and total_turns:
@@ -1858,8 +1863,8 @@ class AgentTUI(App):
         async def on_journal_result(event: AgentEventData):
             if event.event != AgentEvent.JOURNAL_RESULT:
                 return
-            success = event.data.get("success", False)
-            message = event.data.get("message", "")
+            success = event.field("success", False)
+            message = event.field("message", "")
             if success:
                 self._update_info_content(f"[green]{message}[/]")
             else:
@@ -1919,7 +1924,7 @@ class AgentTUI(App):
             if event.event != AgentEvent.MESSAGES_CLEARED:
                 return
             # Deferred /clear or /clear all completed at safe boundary
-            count = event.data.get("count", 0)
+            count = event.field("count", 0)
             # Both "all" and "trim" modes clear the display
             if self._chat_ready():
                 await self._chat.remove_children()
@@ -1947,7 +1952,7 @@ class AgentTUI(App):
             # after chain-restart records are injected, so the user sees
             # the new content. Deferred (heavier widget-tree operation),
             # but self.agent.messages is already populated by this point.
-            system_line = event.data.get("system_line")
+            system_line = event.field("system_line")
 
             async def _do_rebuild():
                 await self._rebuild_chat()
@@ -1961,9 +1966,9 @@ class AgentTUI(App):
             if event.event != AgentEvent.CONTEXT_LOADED:
                 return
             # Deferred /load completed at safe boundary
-            success = event.data.get("success", False)
-            message = event.data.get("message", "")
-            incomplete = event.data.get("incomplete", False)
+            success = event.field("success", False)
+            message = event.field("message", "")
+            incomplete = event.field("incomplete", False)
             if success:
                 # Sync the token display to the loaded record, and drop the
                 # safe-point estimate - it describes the history just replaced.
@@ -2000,8 +2005,8 @@ class AgentTUI(App):
         async def on_degenerate_nudge(event: AgentEventData):
             if event.event != AgentEvent.DEGENERATE_NUDGE:
                 return
-            message = event.data.get("message", "")
-            level = event.data.get("level", "info")
+            message = event.field("message", "")
+            level = event.field("level", "info")
             style = "yellow" if level == "warning" else "dim"
             asyncio.create_task(
                 self._write_system(
@@ -2094,7 +2099,7 @@ class AgentTUI(App):
         async def on_context_estimate(event: AgentEventData):
             if event.event != AgentEvent.CONTEXT_ESTIMATE:
                 return
-            est = event.data.get("estimated_tokens", 0)
+            est = event.field("estimated_tokens", 0)
             self.call_later(self._set_context_estimate, est)
 
         @self.agent.on_event
@@ -2122,7 +2127,7 @@ class AgentTUI(App):
         async def on_polite_waiting(event: AgentEventData):
             if event.event != AgentEvent.POLITE_WAITING:
                 return
-            elapsed = event.data.get("elapsed", 0.0)
+            elapsed = event.field("elapsed", 0.0)
             self.call_later(self._set_polite_waiting, elapsed)
             if self._info_pane_mode == "queue":
                 # Already showing queue — refresh with "Waiting for lock" header
@@ -2279,6 +2284,13 @@ class AgentTUI(App):
 
         # Start spinner animation (respects spinner_speed setting)
         self._restart_spinner(self.agent.spinner_speed)
+
+        # A goal window counts down in WALL-CLOCK time, so it needs a repaint
+        # of its own: the spinner timer only runs while processing (and not at
+        # all with the spinner off), which would leave `grn:` frozen while
+        # idle or paused and then jumping when something else repainted. The
+        # callback is a no-op unless a window is armed.
+        self._goal_timer = self.set_interval(1.0, self._tick_goal)
 
         # Initial status update
         self.update_status()
@@ -2524,6 +2536,9 @@ class AgentTUI(App):
         # Stop the spinner timer
         if hasattr(self, "_spinner_timer") and self._spinner_timer is not None:
             self._spinner_timer.stop()
+        # Stop the goal countdown timer (the `grn:` repaint)
+        if getattr(self, "_goal_timer", None) is not None:
+            self._goal_timer.stop()
         self.agent.stop(StopReason.QUIT)
         if self._agent_task:
             self._agent_task.cancel()
@@ -2697,6 +2712,20 @@ class AgentTUI(App):
         was_at_bottom = self._is_at_bottom()
         content = escape_markup(text) if escape_text else text
         msg = Static(f"[dim]{content}[/]", classes="system-message", markup=True)
+        if await self._safe_mount(msg):
+            await self._scroll_if_at_bottom(was_at_bottom)
+
+    async def _write_agent(self, text: str) -> None:
+        """Write a display-only Agent: line (the ask-user question's mirror
+        of _write_user - the class carries the magenta)."""
+        if not self._chat_ready():
+            return
+        was_at_bottom = self._is_at_bottom()
+        msg = Static(
+            f"[bold]Agent:[/] {escape_markup(text)}",
+            classes="assistant-message",
+            markup=True,
+        )
         if await self._safe_mount(msg):
             await self._scroll_if_at_bottom(was_at_bottom)
 
@@ -3060,6 +3089,58 @@ class AgentTUI(App):
 
     # ── The selection panel (one occupant of the info-pane slot) ─────────
 
+    async def _ask_user_bridge(self, request: dict) -> dict | None:
+        """The ask-user tool's half: the request IS an open_selection call.
+
+        The cursor pre-lands on the first recommended option and the
+        recommended indices start ticked (multi), so Enter-without-touching
+        accepts the recommendation - the nudge is the point. The tool reports
+        back whether the user's final answer matched it.
+
+        The panel is also a WAITING state, so three things happen around it:
+        the bell rings (same semantic as the /pause bell), the spinner stops
+        (the agent waits on a human, not on compute) and is restored to its
+        PRIOR state after - a blind restart would spin a between-turn panel -
+        and the answer goes into the chat as a ``You:`` line, display-only:
+        the model already has it inside the tool result.
+        """
+        indices = request["recommend_indices"]
+        labels = ", ".join(request["options"][i] for i in indices)
+        self._bell.on_paused()
+        # The question goes into the chat too: the collapsed tool widget is a
+        # trace, and without this the options and the recommendation vanish
+        # with the panel. Mounted BEFORE the panel opens so chat and panel
+        # agree from the first frame; cancel keeps it (the question WAS
+        # asked) and simply gets no You: line.
+        question_line = _ask_user_tool.format_chat_question(request)
+        if question_line:
+            await self._write_agent(question_line)
+        # _restart_spinner PERSISTS the speed to the agent (existing behaviour,
+        # /spinner relies on it) - so the pre-open speed must be captured
+        # BEFORE stopping, or the restore reads back the "off" just written.
+        spinner_speed_before = getattr(self.agent, "spinner_speed", "fast")
+        spinner_was_running = getattr(self, "_spinner_timer", None) is not None
+        if spinner_was_running:
+            self._restart_spinner("off")
+        try:
+            answer = await self.open_selection(
+                request["question"],
+                request["options"],
+                mode="multi" if request["multi"] else "single",
+                allow_text=True,
+                initial=indices[0],
+                ticked=indices,
+                recommend_text=f"\u2605 recommended: {labels} - {request['recommend_reason']}",
+            )
+        finally:
+            if spinner_was_running:
+                self._restart_spinner(spinner_speed_before)
+        if answer is not None:
+            line = _ask_user_tool.format_chat_answer(answer)
+            if line:
+                await self._write_user(line)
+        return answer
+
     async def open_selection(
         self,
         prompt: str,
@@ -3067,6 +3148,9 @@ class AgentTUI(App):
         mode: str = "single",
         allow_text: bool = True,
         note: str | None = None,
+        initial: int | None = None,
+        ticked: list[int] | None = None,
+        recommend_text: str | None = None,
     ) -> dict | None:
         """Ask the user to choose. Returns ``{"selected", "text"}`` or None.
 
@@ -3087,7 +3171,14 @@ class AgentTUI(App):
             return None  # already asking; one question at a time
 
         panel = SelectionPanel(
-            prompt, options, mode=mode, allow_text=allow_text, note=note
+            prompt,
+            options,
+            mode=mode,
+            allow_text=allow_text,
+            note=note,
+            initial=initial,
+            ticked=ticked,
+            recommend_text=recommend_text,
         )
         self._select_panel = panel
         self._select_future = asyncio.get_running_loop().create_future()
@@ -3374,6 +3465,23 @@ class AgentTUI(App):
             frames = self._get_spinner_frames()
             self._spinner_index = (self._spinner_index + 1) % len(frames)
 
+    def _tick_goal(self) -> None:
+        """Repaint once a second while a goal window is armed.
+
+        The bar's ``grn:`` is the time LEFT in the window, so it changes with
+        the wall clock rather than with agent activity - see the timer's start
+        in ``on_mount`` for why the spinner tick cannot cover this.
+
+        It also repaints ONCE after the window expires: ``grn:`` stops being
+        armed at exactly the moment the segment has to fall back to ``dur:``,
+        and nothing else is guaranteed to repaint the bar then - ``_expire_goal``
+        runs off agent activity, so an idle session would keep the last
+        ``grn: -0:00`` on screen indefinitely.
+        """
+        armed = getattr(self.agent, "goal_active", False)
+        if armed or getattr(self, "_grn_shown", False):
+            self.update_status()
+
     def _restart_spinner(self, speed: str) -> None:
         """Restart the spinner timer with a new speed, or stop it.
 
@@ -3445,9 +3553,11 @@ class AgentTUI(App):
     def _update_status_body(self) -> None:
         """Update the status line display.
 
-        Uses event-driven status from agent (self.status) as primary source,
-        with special handling for TUI-specific states (pausing, stopped).
-        Spinner animates based on processing state.
+        Rendering is pure (agent13/status_bar.py): gather a snapshot,
+        perform the bar's two side effects OUTSIDE the renderer, write the
+        two Statics. The re-entrancy guard in update_status stays - the
+        snapshot still READS reactives. (Review #4 deepening, 2026-12-15:
+        the ~187-line inline body became gather + render.)
         """
         # Guard: bail if widgets aren't mounted yet.
         # Reactive watchers (e.g. watch_processing) can fire before on_mount
@@ -3456,173 +3566,75 @@ class AgentTUI(App):
         if not hasattr(self, "_status_left"):
             return
 
-        # Spinner logic based on processing state and speed setting
-        if self.agent.spinner_speed == "off":
-            # Show a static indicator when processing, nothing when idle
-            spinner = "..." if self.processing else ""
-        elif self.agent.is_pausing:
-            spinner = self._get_spinner_frames()[self._spinner_index]
-        elif self.processing and self._polite_wait_elapsed is None:
-            # Spinner only when actually processing, not during polite wait
-            spinner = self._get_spinner_frames()[self._spinner_index]
-        else:
-            spinner = ""
+        snap = self._status_snapshot()
+        # The two side effects that used to fire INSIDE the renderer on
+        # every repaint (10x/s while the spinner ticks) now fire once per
+        # snapshot, here - the renderer stays pure.
+        # Read by _tick_goal: while this is True the bar is showing a
+        # countdown, so the 1 Hz tick owes it one more repaint after expiry.
+        self._grn_shown = snap.goal_active
+        if snap.last_tps > 500 and is_debug_enabled():
+            # Log the anomaly but don't display it.
+            log_tps_event("sanity_check_failed", {"absurd_tps": snap.last_tps})
 
-        # Get status - use agent.pause_state as primary source (single source of truth)
-        if self.agent.is_pausing:
-            status_text = "pausing"
-        elif not self._agent_task or self._agent_task.done():
-            status_text = "stopped"
-        elif self.agent.is_paused:
-            status_text = "paused"
-        else:
-            # Use the agent's current status (always up-to-date, no stale cache)
-            status_text = self.agent.status.value.lower()
+        left, right = render_bar(snap)
+        self._status_left.update(left)
+        self._status_right.update(right)
 
-        # Polite-mode overlay: when waiting for the shared lock, append the
-        # elapsed seconds to the normal status text (e.g. "wait: 5s").
-        # The setting value (M) is shown on the right side as "pol: M".
-        if self._polite_wait_elapsed is not None:
-            status_text = f"wait: {int(self._polite_wait_elapsed)}s"
-
-        # Format token counts with k suffix for thousands
-        def format_tokens(n: int) -> str:
-            if n >= 1000:
-                return f"{n / 1000:.1f}k"
-            return str(n)
-
-        # Show the live estimate (with "~") at a safe point; the grounded
-        # count (no "~") once the next LLM call reports it.
-        if self.context_is_estimated:
-            total_str = f"~{format_tokens(self.estimated_context)}"
-        else:
-            total_str = format_tokens(self.prompt_tokens)
-
-        # Queue count: when polite-waiting, the current item is dequeued but
-        # blocked on the lock — it hasn't started processing. Count it so the
-        # user sees "Queue: 1" (not 0) for their blocked message.
-        queue_count = self.agent.queue.pending_count
-        if (
-            self._polite_wait_elapsed is not None
-            and self.agent.queue.current is not None
-        ):
-            queue_count += 1
-        queue_info = f" | Queue: {queue_count}" if queue_count > 0 else ""
-
-        # Update left side (status info)
-        # Compress the model name to fit the bar (provider stays full).
-        compressed_model = compress_model(self.agent.model)
-        provider_name = current_provider_name(self.agent)
-        model_display = (
-            f"{provider_name}/{compressed_model}" if provider_name else compressed_model
+    def _status_snapshot(self) -> StatusSnapshot:
+        """Gather everything the bar renders, once - the only place that
+        knows the Agent's shape for the bar (the StatusSource pattern from
+        agent13/status.py, applied to the bar)."""
+        agent = self.agent
+        armed = getattr(agent, "goal_active", False)
+        provider_name = current_provider_name(agent)
+        compressed_model = compress_model(agent.model)
+        return StatusSnapshot(
+            spinner_speed=agent.spinner_speed,
+            spinner_frames=tuple(self._get_spinner_frames()),
+            spinner_index=self._spinner_index,
+            processing=self.processing,
+            is_pausing=agent.is_pausing,
+            is_paused=agent.is_paused,
+            agent_stopped=not self._agent_task or self._agent_task.done(),
+            agent_status=agent.status.value.lower(),
+            polite_wait_elapsed=self._polite_wait_elapsed,
+            model_display=(
+                f"{provider_name}/{compressed_model}"
+                if provider_name
+                else compressed_model
+            ),
+            focus_name=agent._session_focus_name,
+            queue_pending=agent.queue.pending_count,
+            queue_current_present=agent.queue.current is not None,
+            goal_active=armed,
+            goal_remaining=agent.goal_remaining if armed else 0.0,
+            task_clock_has_value=agent.task_clock.has_value,
+            task_clock_elapsed=agent.task_clock.elapsed(),
+            context_is_estimated=self.context_is_estimated,
+            estimated_context=self.estimated_context,
+            prompt_tokens=self.prompt_tokens,
+            auto_context_threshold=getattr(agent, "auto_context_threshold", 0),
+            ctx_warn_fg=self._ctx_warn_fg,
+            ctx_warn_bg=self._ctx_warn_bg,
+            ctx_crit_fg=self._ctx_crit_fg,
+            ctx_crit_bg=self._ctx_crit_bg,
+            chain_total=getattr(agent, "chain_count", 0),
+            chain_used=getattr(agent, "auto_context_chain_used", 0),
+            turn_count=sum(1 for m in agent.messages if is_turn_start(m)),
+            mcp_connected=bool(agent.mcp and agent.mcp.is_connected()),
+            journal_mode=agent.journal_mode,
+            polite_interval=(
+                int(agent.polite_lock.interval)
+                if agent.polite_lock is not None
+                else None
+            ),
+            devel_mode=agent.devel_mode,
+            tools_successes=agent.tool_stats.total_successes,
+            tools_calls=agent.tool_stats.total_calls,
+            last_tps=self._last_tps,
+            reasoning_effort_level=getattr(agent, "reasoning_effort_level", "off"),
         )
-        # Focus name (session identity; hidden when unset)
-        focus_name = self.agent._session_focus_name
-        focus_info = f" | focus: {focus_name}" if focus_name else ""
-        left_side = (
-            f"{spinner} {status_text} | {model_display}{focus_info}{queue_info}".strip()
-        )
-        self._status_left.update(left_side)
-
-        # Update right side (duration, context, mcp, tools, tps)
-        # Task duration: time on the current task, excluding paused time.
-        # The agent owns the clock (it survives the auto-context wrap-up and
-        # chain restarts, and freezes while paused); the bar only formats it.
-        # A frozen clock keeps showing the finished task's total until the
-        # next task starts.
-        #
-        # While a goal window (/grind) is armed the segment gains a
-        # denominator: the window's length. Both sides are H:MM - the
-        # numerator used to be m:ss with unbounded minutes, so a 3.5-hour task
-        # rendered "210:00" next to a "4:00" window. The has_value gate is
-        # bypassed while armed: an open window is information even before the
-        # first turn.
-        elapsed_str = ""
-        goal_active = getattr(self.agent, "goal_active", False)
-        if self.agent.task_clock.has_value or goal_active:
-            elapsed = goal_rules.format_window(self.agent.task_clock.elapsed())
-            if goal_active:
-                window = goal_rules.format_window(self.agent.goal_window)
-                elapsed_str = f"dur: {elapsed}/{window} | "
-            else:
-                elapsed_str = f"dur: {elapsed} | "
-
-        # Context (always shown, positioned after duration). The segment is
-        # styled at 80% and 90% of the auto-context threshold, so the wrap-up
-        # is visible before it fires. The style is derived from the SAME
-        # number the bar displays (estimate while estimated, grounded count
-        # otherwise) - a style computed from the other one would contradict
-        # the digits. Disabled auto-context (threshold 0) means nothing to be
-        # close to, so no style. Colours come from [ui] in the config file;
-        # "" leaves a channel alone, so the default is coloured text on the
-        # bar's own background and a "black on red" pair gives a solid block.
-        ctx_str = f"Ctx: {total_str}"
-        ctx_value = (
-            self.estimated_context if self.context_is_estimated else self.prompt_tokens
-        )
-        ctx_style = ctx_alert_style(
-            ctx_value,
-            getattr(self.agent, "auto_context_threshold", 0),
-            self._ctx_warn_fg,
-            self._ctx_warn_bg,
-            self._ctx_crit_fg,
-            self._ctx_crit_bg,
-        )
-        if ctx_style:
-            ctx_str = f"[{ctx_style}]{ctx_str}[/]"
-
-        # Turn count: "trn: total:turn:turns" - session-lifetime compaction
-        # total (persists across saves), chain restarts THIS turn (resets per
-        # turn), turns in history. Hidden while both are zero (brand-new
-        # session), shown from the first turn/chain onward.
-        turn_count = sum(1 for m in self.agent.messages if is_turn_start(m))
-        chain_used = getattr(self.agent, "auto_context_chain_used", 0)
-        chain_total = getattr(self.agent, "chain_count", 0)
-        if chain_used > 0 or turn_count > 0:
-            trn_str = f" | trn: {chain_total}:{chain_used}:{turn_count}"
-        else:
-            trn_str = ""
-        # MCP connection status (only show when connected)
-        mcp_str = ""
-        if self.agent.mcp and self.agent.mcp.is_connected():
-            mcp_str = " | mcp: on"
-
-        # Journal mode status (only show when enabled)
-        jnl_str = ""
-        if self.agent.journal_mode:
-            jnl_str = " | jnl: on"
-
-        # Polite mode setting (only show when enabled)
-        pol_str = ""
-        if self.agent.polite_lock is not None:
-            pol_str = f" | pol: {int(self.agent.polite_lock.interval)}"
-
-        # Tool stats (only shown in devel mode)
-        tool_stats = self.agent.tool_stats
-        if self.agent.devel_mode and tool_stats.total_calls > 0:
-            tools_str = (
-                f" | Tools: {tool_stats.total_successes}/{tool_stats.total_calls}"
-            )
-        else:
-            tools_str = ""
-
-        # TPS (shown at the end, only when valid)
-        tps_str = ""
-        if self._last_tps > 0 and self._last_tps <= 500:
-            tps_str = f" | tps: {self._last_tps:.1f}"
-        elif self._last_tps > 500:
-            # Log the anomaly but don't display it
-            if is_debug_enabled():
-                log_tps_event("sanity_check_failed", {"absurd_tps": self._last_tps})
-        # Reasoning effort (only when overridden - "off" is the default state and
-        # stays hidden, same convention as trn:)
-        rsn_str = ""
-        if getattr(self.agent, "reasoning_effort_level", "off") != "off":
-            rsn_str = f" | rsn: {self.agent.reasoning_effort_level}"
-
-        # Build right side: dur: | Ctx: | trn: | mcp: | jnl: | pol: | rsn: | Tools: | tps:
-        right_side = f"{elapsed_str}{ctx_str}{trn_str}{mcp_str}{jnl_str}{pol_str}{rsn_str}{tools_str}{tps_str}".strip()
-        self._status_right.update(right_side)
 
     def watch_status(self, old: str, new: str) -> None:
         self.update_status()
@@ -3856,12 +3868,12 @@ class AgentTUI(App):
         # /retry: the shared handler removed the last group; the TUI's tail is
         # to load the text into the input for editing rather than re-send it.
         if "user_text" in result.data:
-            self._load_retry_text(result.data["user_text"])
+            self._load_retry_text(result.field("user_text"))
             return True
 
         # /prompt with no args: the TUI's tail is its completion picker, not a
         # printed list (the REPL prints the list).
-        prompt_picker = result.data.get("prompt_picker")
+        prompt_picker = result.field("prompt_picker")
         if prompt_picker:
             names, active = prompt_picker
             self._enter_command_completion("prompt", names, active)
@@ -3871,29 +3883,29 @@ class AgentTUI(App):
         # no input field, so it prints the text instead).
         if "snippet_text" in result.data:
             input_field = self.query_one("#input-field", ChatTextArea)
-            input_field.text = result.data["snippet_text"]
+            input_field.text = result.field("snippet_text")
             input_field.focus()
             return True
 
         # /snippet add|delete|rename: keep the dynamic slash commands in step.
         # Not consumed - the handler's confirmation still renders.
-        added = result.data.get("snippet_added")
+        added = result.field("snippet_added")
         if added:
             self._add_snippet_slash_command(added)
-        removed = result.data.get("snippet_removed")
+        removed = result.field("snippet_removed")
         if removed:
             self._remove_snippet_slash_command(removed)
 
         # /wrapup, /chain, /journal last|all: queue the agent turn. Not
         # consumed - the handler's confirmation still renders.
-        agent_message = result.data.get("agent_message")
+        agent_message = result.field("agent_message")
         if agent_message:
             text, kind, data = agent_message
             asyncio.create_task(self.agent.add_message(text, kind=kind, data=data))
 
         # /mcp connect|disconnect|reload: the action is async. Not consumed -
         # the handler's "Connecting..." shows until the result replaces it.
-        mcp_action = result.data.get("mcp_action")
+        mcp_action = result.field("mcp_action")
         if mcp_action:
             asyncio.create_task(self._run_mcp_action(mcp_action))
 
@@ -3901,42 +3913,42 @@ class AgentTUI(App):
         # handler returned the non-interactive text for front-ends that have
         # no panel, so open the panel INSTEAD of rendering that - hence the
         # `return True` (handled).
-        if result.data.get("mcp_configure"):
+        if result.field("mcp_configure"):
             asyncio.create_task(self._run_mcp_configure())
             return True
 
         # /tools configure: same contract as /mcp configure - the panel IS the
         # TUI's half of the command, so the handler's text is not rendered.
-        if result.data.get("tools_configure"):
+        if result.field("tools_configure"):
             asyncio.create_task(self._run_tools_configure())
             return True
 
         # /new_session: the wipe is always deferred through the queue, so it
         # lands at a safe boundary. The chat display is reset by the
         # MESSAGES_CLEARED handler, not here.
-        clear_mode = result.data.get("clear_mode")
+        clear_mode = result.field("clear_mode")
         if clear_mode:
             asyncio.create_task(self.agent.request_clear(mode=clear_mode))
 
         # /load: deferred through the queue. The path is recorded first so
         # on_context_loaded can capture the resumed token stats.
-        load_path = result.data.get("load_path")
+        load_path = result.field("load_path")
         if load_path:
             self._pending_load_path = Path(load_path)
             asyncio.create_task(self.agent.request_load(load_path))
         if not args.strip():
             if "models" in result.data:
                 self._enter_command_completion(
-                    "model", result.data["models"], result.data.get("current", "")
+                    "model", result.field("models"), result.field("current", "")
                 )
                 return True
             if "providers" in result.data:
                 self._enter_command_completion(
-                    "provider", result.data["providers"], result.data.get("current", "")
+                    "provider", result.field("providers"), result.field("current", "")
                 )
                 return True
 
-        base_url = result.data.get("base_url")
+        base_url = result.field("base_url")
         if base_url:
             self._render_command_result(result, args)
             asyncio.create_task(self._fetch_and_show_models(base_url))

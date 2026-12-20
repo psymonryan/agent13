@@ -49,6 +49,7 @@ from agent13.pins import (
     get_pinned_tool_calls_in_reasoning,
     get_pinned_toolview,
     get_tool_pins,
+    migrate_project_pins,
 )
 from agent13.skills import SkillManager, sync_default_skills
 from agent13.snippets import SnippetManager
@@ -826,6 +827,12 @@ Provider names are read from ~/.agent13/config.toml
                 file=sys.stderr,
             )
             sys.exit(1)
+
+    # Pins live in the project's own .agent13/pins.toml. A project first
+    # started on the old central store is migrated here - before any pin is
+    # read below - so the whole run sees one store. Non-fatal on failure: the
+    # central fallback read keeps the pins working.
+    migrate_project_pins()
 
     # Set sandbox mode if specified
     if args.sandbox:

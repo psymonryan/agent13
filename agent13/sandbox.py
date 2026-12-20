@@ -18,6 +18,7 @@ from typing import Optional
 import tomllib
 
 from agent13.config_paths import get_config_file
+from agent13.stream_capture import Captured, StreamCapture
 
 # Hard cap on the command tool's timeout argument, in seconds.
 # Shared by the clamp in tools/command.py and the timeout error messages
@@ -517,7 +518,7 @@ def get_effective_sandbox_mode(
 # ---------------------------------------------------------------------------
 # Sandbox pinning (per-project persistent sandbox mode)
 # ---------------------------------------------------------------------------
-# Pins live in the shared per-project pins file (~/.agent13/pins.toml,
+# Pins live in the project's own pins file (<project>/.agent13/pins.toml,
 # [sandbox] section) managed by agent13.pins - see that module for the file
 # format. The typed helpers below keep the SandboxMode enum out of the
 # generic pin store.
@@ -637,7 +638,9 @@ def run_sandboxed(
         command: The command to run
         mode: The sandbox mode
         timeout: Timeout in seconds (default 120)
-        max_output: Maximum output size in bytes (default 100KB)
+        max_output: Output budget in bytes (default 100KB); a stream over
+            the budget spills COMPLETELY to a temp file and the result
+            carries its head + tail inline
         project_dir: The project directory (defaults to cwd)
 
     Returns:
@@ -646,7 +649,8 @@ def run_sandboxed(
         - exit_code: int
         - stdout: str
         - stderr: str
-        - truncated: bool (if output was truncated)
+        - stdout_bytes/stderr_bytes: int (real totals)
+        - truncated: bool (if output was spilled to a file)
         - timed_out: bool (if command timed out)
         - sandbox_mode: str (the mode used)
     """
@@ -670,28 +674,25 @@ def run_sandboxed(
             cwd=str(project_dir) if project_dir else None,
         )
 
-        stdout = _decode_output(result.stdout or b"")
-        stderr = _decode_output(result.stderr or b"")
-        truncated = False
-
-        # Truncate output if needed
-        if len(stdout) > max_output:
-            stdout = (
-                stdout[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-            )
-            truncated = True
-        if len(stderr) > max_output:
-            stderr = (
-                stderr[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-            )
-            truncated = True
+        # Capture through the SAME sink as the async path: the complete
+        # stream goes to a spill file once it outgrows the budget, so the
+        # "full output saved" marker is always true. subprocess.run cannot
+        # stream, so this path bounds what is RETURNED, not what is held
+        # (it has no production callers).
+        out_cap = StreamCapture("command", max_output, "stdout")
+        err_cap = StreamCapture("command", max_output, "stderr")
+        out_cap.feed(result.stdout or b"")
+        err_cap.feed(result.stderr or b"")
+        stdout, stderr = out_cap.finish(), err_cap.finish()
 
         return {
             "success": result.returncode == 0,
             "exit_code": result.returncode,
-            "stdout": stdout,
-            "stderr": stderr,
-            "truncated": truncated,
+            "stdout": stdout.text,
+            "stderr": stderr.text,
+            "stdout_bytes": stdout.total_bytes,
+            "stderr_bytes": stderr.total_bytes,
+            "truncated": stdout.spilled or stderr.spilled,
             "timed_out": False,
             "status": "completed",
             "output_encoding": "utf-8",
@@ -699,17 +700,18 @@ def run_sandboxed(
         }
 
     except subprocess.TimeoutExpired as e:
-        # TimeoutExpired carries the output captured before the kill; it may
-        # be bytes even in text mode
-        def _to_text(data) -> str:
-            if data is None:
-                return ""
-            if isinstance(data, bytes):
-                return _decode_output(data)
-            return data
+        # TimeoutExpired carries the output captured before the kill; route
+        # it through the same capture so a large partial output spills to a
+        # complete file instead of being sliced (it may be bytes even in
+        # text mode).
+        def _to_cap(data, stream: str) -> Captured:
+            raw = b"" if data is None else (data if isinstance(data, bytes) else str(data).encode("utf-8", "replace"))
+            cap = StreamCapture("command", max_output, stream)
+            cap.feed(raw)
+            return cap.finish()
 
         return _timeout_result(
-            timeout, _to_text(e.stdout), _to_text(e.stderr), mode, max_output
+            timeout, _to_cap(e.stdout, "stdout"), _to_cap(e.stderr, "stderr"), mode
         )
     except FileNotFoundError as e:
         return {
@@ -813,7 +815,9 @@ async def run_sandboxed_async(
         command: The command to run
         mode: The sandbox mode
         timeout: Timeout in seconds (default 120)
-        max_output: Maximum output size in bytes (default 100KB)
+        max_output: Output budget in bytes (default 100KB); a stream over
+            the budget spills COMPLETELY to a temp file and the result
+            carries its head + tail inline
         project_dir: The project directory (defaults to cwd)
 
     Returns:
@@ -822,7 +826,8 @@ async def run_sandboxed_async(
         - exit_code: int
         - stdout: str
         - stderr: str
-        - truncated: bool (if output was truncated)
+        - stdout_bytes/stderr_bytes: int (real totals)
+        - truncated: bool (if output was spilled to a file)
         - timed_out: bool (if command timed out)
         - sandbox_mode: str (the mode used)
     """
@@ -870,21 +875,23 @@ async def run_sandboxed_async(
             cwd=str(project_dir) if project_dir else None,
         )
 
-    # Pump both streams into chunk lists so partial output survives a
-    # timeout kill - cancelling communicate() would discard data already
-    # read.
-    chunks_out: list[bytes] = []
-    chunks_err: list[bytes] = []
+    # Pump both streams into a StreamCapture so partial output survives a
+    # timeout kill AND the complete stream lands in a spill file once it
+    # outgrows the budget - memory stays bounded, and the on-disk file is
+    # the whole output (cancelling communicate() would discard data already
+    # read).
+    cap_out = StreamCapture("command", max_output, "stdout")
+    cap_err = StreamCapture("command", max_output, "stderr")
 
-    async def _pump(stream, chunks: list[bytes]) -> None:
+    async def _pump(stream, cap: StreamCapture) -> None:
         while True:
             chunk = await stream.read(65536)
             if not chunk:
                 break
-            chunks.append(chunk)
+            cap.feed(chunk)
 
-    pump_out = asyncio.create_task(_pump(process.stdout, chunks_out))
-    pump_err = asyncio.create_task(_pump(process.stderr, chunks_err))
+    pump_out = asyncio.create_task(_pump(process.stdout, cap_out))
+    pump_err = asyncio.create_task(_pump(process.stderr, cap_err))
 
     try:
         timed_out = False
@@ -902,32 +909,19 @@ async def run_sandboxed_async(
         except asyncio.TimeoutError:
             await _kill_process_tree(process)
 
-        stdout = _decode_output(b"".join(chunks_out))
-        stderr = _decode_output(b"".join(chunks_err))
+        stdout, stderr = cap_out.finish(), cap_err.finish()
 
         if timed_out:
-            return _timeout_result(timeout, stdout, stderr, mode, max_output)
-
-        truncated = False
-
-        # Truncate output if needed
-        if len(stdout) > max_output:
-            stdout = (
-                stdout[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-            )
-            truncated = True
-        if len(stderr) > max_output:
-            stderr = (
-                stderr[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-            )
-            truncated = True
+            return _timeout_result(timeout, stdout, stderr, mode)
 
         return {
             "success": process.returncode == 0,
             "exit_code": process.returncode,
-            "stdout": stdout,
-            "stderr": stderr,
-            "truncated": truncated,
+            "stdout": stdout.text,
+            "stderr": stderr.text,
+            "stdout_bytes": stdout.total_bytes,
+            "stderr_bytes": stderr.total_bytes,
+            "truncated": stdout.spilled or stderr.spilled,
             "timed_out": False,
             "status": "completed",
             "output_encoding": "utf-8",
@@ -986,37 +980,31 @@ async def run_sandboxed_async(
 
 def _timeout_result(
     timeout: float,
-    stdout: str,
-    stderr: str,
+    stdout: Captured,
+    stderr: Captured,
     mode: SandboxMode,
-    max_output: int,
 ) -> dict:
     """Build the result dict for a timed-out command, keeping partial output.
 
-    Output captured before the kill is preserved (truncated like the normal
-    path) so the caller can see how far the command got.
+    Output captured before the kill is preserved exactly as the normal path
+    captures it (head + marker + tail, complete stream on disk when it
+    outgrew the budget) so the caller can see how far the command got.
     """
-    truncated = False
-    if len(stdout) > max_output:
-        stdout = stdout[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-        truncated = True
-    if len(stderr) > max_output:
-        stderr = stderr[:max_output] + f"\n... [Output truncated at {max_output} bytes]"
-        truncated = True
-
     message = (
         f"Command timed out after {timeout} seconds. If it legitimately "
         f"needs longer, re-run with a larger timeout (timeout is in "
         f"SECONDS: default 120, max {MAX_COMMAND_TIMEOUT:g})."
     )
-    stderr = (stderr + "\n" if stderr else "") + message
+    stderr_text = (stderr.text + "\n" if stderr.text else "") + message
 
     return {
         "success": False,
         "exit_code": -1,
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": truncated,
+        "stdout": stdout.text,
+        "stderr": stderr_text,
+        "stdout_bytes": stdout.total_bytes,
+        "stderr_bytes": stderr.total_bytes,
+        "truncated": stdout.spilled or stderr.spilled,
         "timed_out": True,
         "status": "timeout",
         "output_encoding": "utf-8",

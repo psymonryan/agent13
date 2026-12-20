@@ -46,8 +46,15 @@ from agent13.queue import AgentQueue
 
 @pytest.fixture(autouse=True)
 def isolated_config_dir(tmp_path, monkeypatch):
-    """Isolate the pins file and config dir for every test in this module."""
+    """Isolate the config dir AND the project dir for every test in this module.
+
+    Pins live in the project's own ``.agent13/pins.toml``, so the cwd has to
+    be a temp dir too - otherwise a pin written here lands in the repo.
+    """
     monkeypatch.setenv("AGENT13_CONFIG_DIR", str(tmp_path / "config"))
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    monkeypatch.chdir(project_dir)
 
 
 def _stub_agent(level="off"):
@@ -716,7 +723,6 @@ class TestQuickVariantMethod:
         agent.reasoning_quick_level = ":nothink"
         result = execute_reasoning_effort(agent, "")
         assert "test-model:nothink" in result.message
-        assert result.data["quick"] == ":nothink"
 
     def test_variant_pin_applied_at_construction(self):
         pin_reasoning_quick(":nothink")

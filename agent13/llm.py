@@ -4,6 +4,7 @@ import datetime
 import importlib
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -224,23 +225,41 @@ def is_transient_backend_error(error: Exception) -> bool:
     return False
 
 
+# The oMLX server's machine codes for a failed tool-call generation
+# (omlx/server.py ``_tool_call_failure``): a call cut by the stream, or one that
+# parsed but is malformed. A bare APIError carrying either is the SDK's
+# mid-stream tool-call failure.
+_TOOL_CALL_FAILURE_CODES = ("incomplete_tool_call", "invalid_tool_call")
+
+
 def is_unrecoverable_stream_error(error: Exception) -> bool:
-    """Is this the SDK's mid-stream failure - a plain ``APIError``?
+    """Is this the SDK's mid-stream TOOL-CALL failure?
 
     Some backends report a failure INSIDE the response body rather than as an
     HTTP status, so there is nothing to classify by status: the SDK's stream
-    reader raises the BASE ``APIError`` from ``openai/_streaming.py``.
+    reader (``openai/_streaming.py``) raises the BASE ``APIError`` with ``body``
+    set to the server's ``error`` object, so the machine code sits at
+    ``body["code"]``.
+
     Observed 2026-11-29 (agent13 coder session, mid-generation): "Model output
     contains an unrecoverable tool call. Previously delivered tool calls must
     not be executed again on retry." - it killed a turn 18 s in, and the user's
-    instruction stopped mid-task.
+    instruction stopped mid-task. That case carried ``body=None`` and only the
+    message, so when no code is present the classifier falls back to the
+    message text.
 
-    Re-issuing that request is exactly what the server refused, so it must
-    NEVER be retried; it parks so the user can resume (or rephrase) instead.
+    Only the tool-call failure is named: a bare ``APIError`` for some other
+    reason is NOT unrecoverable, so the caller can give it the one-shot retry
+    (agent13/turn.py) instead of parking.
     """
     if isinstance(error, (APIConnectionError, APITimeoutError, APIStatusError)):
         return False
-    return isinstance(error, APIError)
+    if not isinstance(error, APIError):
+        return False
+    body = getattr(error, "body", None)
+    if isinstance(body, Mapping) and body.get("code") in _TOOL_CALL_FAILURE_CODES:
+        return True
+    return "unrecoverable tool call" in (error.message or "")
 
 
 async def stream_response(

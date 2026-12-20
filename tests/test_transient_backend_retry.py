@@ -29,6 +29,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent13 import core as core_mod
+from agent13 import turn as turn_mod
 from agent13.core import Agent
 from agent13.events import AgentEvent
 from agent13.llm import (
@@ -175,15 +176,20 @@ def _mid_stream_api_error():
     """The SDK's mid-stream raise: a PLAIN APIError (openai/_streaming.py).
 
     This is the 2026-11-29 shape - the backend reporting a failure inside the
-    response body, with nothing to classify by HTTP status.
+    response body, with nothing to classify by HTTP status. The SDK sets
+    ``body`` to the server's ``error`` object, so the machine code sits at
+    ``body["code"]``.
     """
     from openai import APIError
 
-    return APIError(
+    message = (
         "Model output contains an unrecoverable tool call. "
-        "Previously delivered tool calls must not be executed again on retry.",
+        "Previously delivered tool calls must not be executed again on retry."
+    )
+    return APIError(
+        message,
         request=_request(),
-        body=None,
+        body={"message": message, "code": "incomplete_tool_call"},
     )
 
 
@@ -240,7 +246,7 @@ async def _run_turn(monkeypatch, script, backoff=(0, 0, 0), timeout=10.0):
     ``backoff`` defaults to zeros: the real tuple totals 65 s and is read at
     call time, and these tests assert the retry POLICY, not the waiting.
     """
-    monkeypatch.setattr(core_mod, "_API_RETRY_BACKOFF", backoff)
+    monkeypatch.setattr(turn_mod, "_API_RETRY_BACKOFF", backoff)
 
     queue_log = []
     monkeypatch.setattr(
@@ -327,6 +333,44 @@ class TestTransientClassification:
         assert not is_unrecoverable_stream_error(_transport_error())
         assert not is_unrecoverable_stream_error(_internal_server_error(507))
         assert not is_unrecoverable_stream_error(ValueError("boom"))
+
+    @pytest.mark.parametrize("code", ["incomplete_tool_call", "invalid_tool_call"])
+    def test_a_tool_call_code_in_the_body_is_unrecoverable(self, code):
+        """The primary path: the SDK's body carries the server's machine code.
+
+        The message here does NOT identify a tool-call failure, so this pins
+        the ``body["code"]`` branch on its own.
+        """
+        from openai import APIError
+
+        error = APIError("mid-stream failure", request=_request(), body={"code": code})
+        assert is_unrecoverable_stream_error(error)
+
+    def test_a_codeless_body_falls_back_to_the_message(self):
+        """The 2026-11-29 shape: ``body=None``, only the message identifies it."""
+        from openai import APIError
+
+        error = APIError(
+            "Model output contains an unrecoverable tool call.",
+            request=_request(),
+            body=None,
+        )
+        assert is_unrecoverable_stream_error(error)
+
+    def test_an_unrelated_bare_api_error_is_NOT_unrecoverable(self):
+        """Only the tool-call failure is named.
+
+        A bare APIError for some other reason may be given the one-shot retry
+        (see TestUnrecoverableOneShotRetry) instead of parking a resumable turn.
+        """
+        from openai import APIError
+
+        error = APIError(
+            "Something else went wrong mid-stream.",
+            request=_request(),
+            body={"message": "Something else went wrong mid-stream."},
+        )
+        assert not is_unrecoverable_stream_error(error)
 
     def test_categorize_error_names_a_transport_error(self):
         """It used to be "Unexpected error: " with an EMPTY message.
@@ -494,6 +538,54 @@ class TestRetryThenPark:
 
 
 # --------------------------------------------------------------------------
+# The one-shot retry: a tool-call failure with nothing delivered
+# --------------------------------------------------------------------------
+
+
+class TestUnrecoverableOneShotRetry:
+    """A mid-stream tool-call failure re-issues ONCE, then parks.
+
+    The server forbids re-running calls it already DELIVERED. With nothing out,
+    a re-issue is a fresh generation - and the tool-call corruption clears on a
+    clean one - so the turn retries once. A second failure parks; it never
+    loops.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_tool_call_failure_with_nothing_delivered_retries_once(
+        self, monkeypatch
+    ):
+        turn = await _run_turn(
+            monkeypatch,
+            [_FakeStream(error=_mid_stream_api_error()), _answer("Recovered")],
+        )
+
+        assert turn.client.attempts == 2, "one retry = two requests"
+        assert turn.retry_notices == []
+        assert turn.assistant_texts == ["Recovered"]
+        assert turn.errors == [], "a retried attempt is not a user-facing error"
+        assert turn.park_notices == []
+        assert not turn.agent.has_incomplete_turn
+        assert turn.queue_log == ["complete"]
+
+    @pytest.mark.asyncio
+    async def test_a_persistent_tool_call_failure_retries_once_then_parks(
+        self, monkeypatch
+    ):
+        """The one-shot latch: a second identical failure parks, it does not loop."""
+        turn = await _run_turn(
+            monkeypatch, [_FakeStream(error=_mid_stream_api_error())]
+        )
+
+        assert turn.client.attempts == 2, "the first attempt plus the one retry"
+        assert len(turn.errors) == 1, "ERROR once, when the turn gives up"
+        assert turn.park_notices == [
+            "Backend error (api) - turn paused, use /resume to retry"
+        ]
+        assert turn.agent.has_incomplete_turn
+
+
+# --------------------------------------------------------------------------
 # Permanent errors are deliberately unchanged
 # --------------------------------------------------------------------------
 
@@ -536,9 +628,9 @@ class TestRetryPolicy:
     """The numbers, pinned so a change to them is a deliberate act."""
 
     def test_three_attempts_over_about_a_minute(self):
-        assert core_mod._MAX_API_RETRIES == 3
-        assert core_mod._API_RETRY_BACKOFF == (5, 15, 45)
-        assert len(core_mod._API_RETRY_BACKOFF) == core_mod._MAX_API_RETRIES
+        assert turn_mod._MAX_API_RETRIES == 3
+        assert turn_mod._API_RETRY_BACKOFF == (5, 15, 45)
+        assert len(turn_mod._API_RETRY_BACKOFF) == turn_mod._MAX_API_RETRIES
 
     @pytest.mark.asyncio
     async def test_the_delays_are_the_ones_announced(self, monkeypatch):

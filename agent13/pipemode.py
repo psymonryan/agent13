@@ -312,7 +312,7 @@ async def run_pipe_mode(
     async def on_status(event):
         if event.event != AgentEvent.STATUS_CHANGE or shutting_down:
             return
-        status = event.data.get("status", "")
+        status = event.field("status", "")
         if status == "idle" and work_started:
             processing_done.set()
 
@@ -332,7 +332,7 @@ async def run_pipe_mode(
     async def on_notification(event):
         if event.event != AgentEvent.NOTIFICATION or shutting_down:
             return
-        message = event.data.get("message", "")
+        message = event.field("message", "")
         if message:
             _log(f"[notice] {message}")
 
@@ -341,8 +341,8 @@ async def run_pipe_mode(
         nonlocal tool_count
         if event.event != AgentEvent.TOOL_CALL or shutting_down:
             return
-        name = event.data.get("name", "")
-        arguments = event.data.get("arguments", {})
+        name = event.field("name", "")
+        arguments = event.field("arguments", {})
 
         _flush_text()
 
@@ -371,7 +371,7 @@ async def run_pipe_mode(
     async def on_tool_result(event):
         if event.event != AgentEvent.TOOL_RESULT or shutting_down:
             return
-        result = event.data.get("result", "")
+        result = event.field("result", "")
 
         # Pop the matching tool call ID (FIFO — tools are sequential)
         tool_id = pending_tool_ids.pop(0) if pending_tool_ids else "toolu_00"
@@ -398,8 +398,8 @@ async def run_pipe_mode(
         nonlocal turn_prompt_tokens, turn_completion_tokens
         if event.event != AgentEvent.TOKEN_USAGE or shutting_down:
             return
-        turn_prompt_tokens += event.data.get("prompt_tokens", 0)
-        turn_completion_tokens += event.data.get("completion_tokens", 0)
+        turn_prompt_tokens += event.field("prompt_tokens", 0)
+        turn_completion_tokens += event.field("completion_tokens", 0)
 
     @agent.on_event
     async def on_error(event):

@@ -92,14 +92,151 @@ class AgentEvent(Enum):
     POLITE_WAIT_ENDED = "polite_wait_ended"  # reason: "cancelled" | "paused" | "queue"
 
 
+# ── The payload contract ─────────────────────────────────────────────────────
+#
+# What each event carries, declared ONCE.  ``emit()`` builds an
+# AgentEventData, which validates against this table - so a payload that gains
+# a typo'd key or loses a required one fails AT THE EMIT SITE, rather than
+# rendering as an empty string or a zero three layers away in a front-end.
+#
+# Value = required (True) or optional (False).  An event absent from the table
+# carries no payload; an event missing from it entirely is a bug, and raises.
+#
+# Derived from all 84 emit sites (core.py, journal.py, polite.py, mcp.py) on
+# 2026-12-13.  The `field()` reader below is the other half of the same
+# contract: asking for a key the event does not carry raises, instead of
+# quietly returning a default.
+EVENT_FIELDS: dict[AgentEvent, dict[str, bool]] = {
+    AgentEvent.ASSISTANT_COMPLETE: {"reasoning": False, "text": False},
+    AgentEvent.ASSISTANT_REASONING: {"source": False, "text": True},
+    AgentEvent.ASSISTANT_TOKEN: {"text": True},
+    AgentEvent.CHAT_CLEAR: {},
+    AgentEvent.CHAT_REBUILD: {"system_line": False},
+    AgentEvent.CONTEXT_ESTIMATE: {"estimated_tokens": True},
+    AgentEvent.CONTEXT_LOADED: {
+        "incomplete": True,
+        "message": True,
+        "success": True,
+    },
+    AgentEvent.DEGENERATE_NUDGE: {"action": True, "level": True, "message": True},
+    AgentEvent.ERROR: {"error_type": True, "exception": True, "message": True},
+    AgentEvent.INTERRUPTED: {},
+    AgentEvent.INTERRUPT_INJECTED: {"item_id": True, "text": True},
+    AgentEvent.ITEM_STARTED: {"item_id": True, "priority": True, "text": True},
+    AgentEvent.JOURNAL_COMPACT: {
+        # The /journal all sweep passes these three through
+        # **event_extras (journal.py:_journal_all); a single-turn journal
+        # passes none of them.
+        "iteration": False,
+        "mode": False,
+        "retrospective": False,
+        "summary": True,
+        "tokens_after": True,
+        "tokens_before": True,
+        "total_turns": False,
+    },
+    AgentEvent.JOURNAL_RESULT: {"message": True, "success": True},
+    AgentEvent.MCP_CONNECTING: {},
+    AgentEvent.MCP_SERVER_ERROR: {"error": True, "server_name": True},
+    AgentEvent.MCP_SERVER_READY: {"server_name": True, "tool_count": True},
+    AgentEvent.MCP_SERVER_STARTED: {"server_name": True, "transport": True},
+    AgentEvent.MCP_SERVER_STDERR: {"line": True, "server_name": True},
+    # The only emit site is the SDK-2.0 fallback (mcp.py:_mcp_fallback_warning):
+    # the server name plus the warning text the TUI renders.  It does NOT
+    # carry tool_count - that key belongs to MCP_SERVER_READY.
+    AgentEvent.MCP_SERVER_WARNING: {"server_name": True, "warning": True},
+    AgentEvent.MESSAGES_CLEARED: {"count": True, "mode": True},
+    # No emit site yet: declared so the table is TOTAL over the enum (an
+    # event that raises "no declared payload" the first time anyone emits it
+    # is a worse welcome than a schema that already exists).
+    AgentEvent.MODEL_CHANGE: {"model": False},
+    AgentEvent.NOTIFICATION: {"duration": False, "level": True, "message": True},
+    AgentEvent.PAUSED: {},
+    AgentEvent.POLITE_ACQUIRED: {},
+    AgentEvent.POLITE_WAITING: {"elapsed": True},
+    AgentEvent.POLITE_WAIT_ENDED: {"reason": True},
+    AgentEvent.QUEUE_UPDATE: {"count": True, "current": True},
+    AgentEvent.RESUMED: {},
+    AgentEvent.STARTED: {},
+    AgentEvent.STATUS_CHANGE: {"status": True},
+    AgentEvent.STOPPED: {},
+    AgentEvent.STREAM_START: {"source": True},
+    AgentEvent.TOKEN_USAGE: {
+        "cached_tokens": False,
+        "completion_tokens": True,
+        "content_chars": False,
+        "effort_sent": False,
+        "prompt_tokens": True,
+        "reasoning_chars": False,
+        "source": False,
+        "total_tokens": True,
+    },
+    AgentEvent.TOOL_CALL: {"arguments": True, "name": True, "seq": False},
+    AgentEvent.TOOL_CALL_PENDING: {},
+    AgentEvent.TOOL_CALL_STARTED: {"id": True, "name": True},
+    AgentEvent.TOOL_RESULT: {"name": True, "result": True, "seq": False},
+    AgentEvent.USER_MESSAGE: {
+        "interrupt": True,
+        "item_id": True,
+        "priority": True,
+        "text": True,
+    },
+}
+
+
 @dataclass
 class AgentEventData:
-    """Data payload for agent events."""
+    """Data payload for agent events, checked against EVENT_FIELDS.
+
+    Construction validates both directions: an undeclared key raises, and so
+    does a missing required one.  ``field()`` is the read side of the same
+    contract.
+    """
 
     event: AgentEvent
     data: dict[str, Any] = field(default_factory=dict)
 
-    # Convenience properties for common event data
+    def __post_init__(self) -> None:
+        fields = EVENT_FIELDS.get(self.event)
+        if fields is None:
+            raise ValueError(
+                f"{self.event.value}: no declared payload - add it to "
+                f"EVENT_FIELDS in agent13/events.py"
+            )
+        unknown = sorted(set(self.data) - set(fields))
+        if unknown:
+            raise ValueError(
+                f"{self.event.value}: undeclared key(s) {', '.join(unknown)}; "
+                f"declared: {', '.join(sorted(fields)) or '(none)'}"
+            )
+        missing = sorted(
+            k for k, required in fields.items() if required and k not in self.data
+        )
+        if missing:
+            raise ValueError(
+                f"{self.event.value}: missing required key(s) "
+                f"{', '.join(missing)}; got: "
+                f"{', '.join(sorted(self.data)) or '(none)'}"
+            )
+
+    def field(self, key: str, default: Any = None) -> Any:
+        """Read a declared key of this event's payload.
+
+        A key the event does not carry raises KeyError naming what it does
+        carry - a typo must not look like "the event had nothing to say".
+        ``default`` covers a declared-but-optional key that is absent.
+        """
+        fields = EVENT_FIELDS.get(self.event, {})
+        if key not in fields:
+            raise KeyError(
+                f"{self.event.value} carries no {key!r}; declared: "
+                f"{', '.join(sorted(fields)) or '(none)'}"
+            )
+        return self.data.get(key, default)
+
+    # Convenience properties for common event data.  LENIENT by design - they
+    # are sugar for the handful of keys read across several event types, so
+    # they return None rather than raising; use field() for a checked read.
     @property
     def text(self) -> str | None:
         """Get text field from data."""

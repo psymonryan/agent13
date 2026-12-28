@@ -47,31 +47,31 @@ class TestToolCallMarkup:
         assert "..." in body
 
     def test_complete_no_args_is_name_only(self):
-        widget = ToolWidget("command")
+        widget = ToolWidget("run_command")
         header = widget._title_markup()
-        assert "command" in header
+        assert "run_command" in header
         assert "…" not in header
         assert widget._content == ""
 
     def test_complete_with_seq_numbers_the_header(self):
-        widget = ToolWidget("command")
-        widget.set_call("command", {"command": "ls -la"}, seq=1)
-        assert "⚙ command 1[/]: ls -la" in widget._title_markup()
+        widget = ToolWidget("run_command")
+        widget.set_call("run_command", {"command": "ls -la"}, seq=1)
+        assert "⚙ run_command 1[/]: ls -la" in widget._title_markup()
 
     def test_complete_without_seq_is_unnumbered(self):
-        widget = ToolWidget("command")
-        widget.set_call("command", {"command": "ls -la"})
-        assert "⚙ command[/]: ls -la" in widget._title_markup()
+        widget = ToolWidget("run_command")
+        widget.set_call("run_command", {"command": "ls -la"})
+        assert "⚙ run_command[/]: ls -la" in widget._title_markup()
 
     def test_result_with_seq_carries_the_call_number(self):
-        widget = ToolWidget("command", kind="result")
+        widget = ToolWidget("run_command", kind="result")
         widget.set_result("total 8", seq=2)
-        assert widget._title_markup() == "[dim]✓ Result 2 (command):[/]"
+        assert widget._title_markup() == "[dim]✓ Result 2 (run_command):[/]"
 
     def test_result_without_seq_is_unnumbered(self):
-        widget = ToolWidget("command", kind="result")
+        widget = ToolWidget("run_command", kind="result")
         widget.set_result("total 8")
-        assert widget._title_markup() == "[dim]✓ Result (command):[/]"
+        assert widget._title_markup() == "[dim]✓ Result (run_command):[/]"
 
     def test_format_tool_args_empty_is_blank(self):
         assert format_tool_args({}) == ""

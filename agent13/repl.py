@@ -40,7 +40,7 @@ from agent13.pins import get_tool_pins
 from agent13.durable_records import startup_focus
 from agent13.file_injection import expand_file_mentions
 from agent13.bell import BellManager
-from agent13.models import fetch_models, format_model_list
+from agent13.models import fetch_models, format_model_list, refresh_models
 from agent13.commands import (
     command_names,
     execute_collapse,
@@ -539,7 +539,11 @@ async def run_repl(
             bell.on_paused()
             return
         if status == "idle" and agent.messages:
-            agent.tracker.turn_end()
+            duration = agent.tracker.turn_end()
+            if duration:
+                # All-time history: pause-excluded turn duration, additive
+                # across the session thread (persisted in saves).
+                agent.alltime_processing_seconds += duration
             bell.on_turn_end()
             # Duration notification
             if _processing_start_time:
@@ -891,6 +895,14 @@ async def run_repl(
                 cmd = user_input.split()[0].lower()
                 args_parts = user_input.split(maxsplit=1)
                 cmd_arg = args_parts[1] if len(args_parts) > 1 else ""
+
+                # /model resolves numbers and partial names against the cached
+                # model list, which is only filled at startup / on /provider
+                # switch. Refresh it first - a backend whose list changed
+                # since then would hand /model <number> the wrong model.
+                # A failed refresh keeps the cache.
+                if cmd.lstrip("/") == "model":
+                    await refresh_models(agent)
 
                 # Shared commands run from the registry. The chain below
                 # covers the ones this front-end implements itself.

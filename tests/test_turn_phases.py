@@ -8,6 +8,7 @@ test_degenerate_nudge / test_polite_integration do the same for their paths);
 these are the unit seams underneath them.
 """
 
+import json
 from unittest.mock import AsyncMock, MagicMock, call
 
 from agent13 import turn as turn_mod
@@ -238,3 +239,82 @@ class TestPoliteBlocks:
 
         turn._release_polite_if_held()
         agent.polite_lock.release.assert_not_called()
+
+
+class TestEndTurnOnCancel:
+    """ask_user's CANCEL ends the turn: the result is RECORDED (history
+    stays valid - every tool_call answered) and "break" stops the round
+    loop, so no second LLM round spends tokens on an ack (2026-12-23:
+    cancel should go back to idle)."""
+
+    CANCEL = json.dumps({"cancelled": True, "note": "the user cancelled",
+                         "end_turn": True})
+    ORDINARY = json.dumps({"selected": "beta", "followed": "equal"})
+
+    def _stub_agent(self, results):
+        """results: one display_text per executed call, in order."""
+        agent = _agent()
+        agent.messages = []
+        agent._turn_tool_seq = 0
+        agent._execute_tool_async = AsyncMock(side_effect=list(results))
+        agent._build_tool_result_content = AsyncMock(
+            side_effect=lambda result, name, tc_id: (
+                {"role": "tool", "content": result}, []
+            )
+        )
+        # Everything AFTER the tool loop, stubbed inert so a "continue"
+        # test reaches the end of the method.
+        agent._wait_if_paused = AsyncMock()
+        agent._set_status = AsyncMock()
+        agent.queue.has_interrupt = False
+        agent._datetime_nudge_due = MagicMock(return_value=False)
+        agent._should_check_threshold = MagicMock(return_value=False)
+        return agent
+
+    def _turn_with(self, agent, calls):
+        turn = _turn(agent)
+        turn.tool_calls = [
+            {"id": f"tc_{i}", "name": name, "arguments": "{}"}
+            for i, name in enumerate(calls)
+        ]
+        return turn
+
+    async def test_the_cancel_marker_breaks_the_round(self):
+        agent = self._stub_agent([self.CANCEL])
+        turn = self._turn_with(agent, ["ask_user"])
+
+        assert await turn._run_tool_calls() == "break"
+        # The result was recorded - history stays API-valid: the
+        # assistant tool-call message PLUS the answered tool result.
+        assert len(agent.messages) == 2
+        assert agent.messages[0]["role"] == "assistant"
+        assert agent.messages[1]["content"] == self.CANCEL
+
+    async def test_an_ordinary_answer_continues(self):
+        agent = self._stub_agent([self.ORDINARY])
+        turn = self._turn_with(agent, ["ask_user"])
+
+        assert await turn._run_tool_calls() == "continue"
+
+    async def test_the_marker_ends_only_an_ask_user_round(self):
+        """A stray end_turn in another tool's JSON is not a stop signal."""
+        agent = self._stub_agent([self.CANCEL])
+        turn = self._turn_with(agent, ["command"])
+
+        assert await turn._run_tool_calls() == "continue"
+
+    async def test_a_malformed_result_never_breaks(self):
+        agent = self._stub_agent(["not json {"])
+        turn = self._turn_with(agent, ["ask_user"])
+
+        assert await turn._run_tool_calls() == "continue"
+
+    async def test_a_batch_still_completes_before_the_break(self):
+        """ask_user cancels mid-batch: the remaining calls must still RUN
+        and be recorded (all tool_calls answered) before the round ends."""
+        agent = self._stub_agent([self.CANCEL, self.ORDINARY])
+        turn = self._turn_with(agent, ["ask_user", "read_file"])
+
+        assert await turn._run_tool_calls() == "break"
+        assert agent._execute_tool_async.await_count == 2
+        assert len(agent.messages) == 3  # assistant + two tool results

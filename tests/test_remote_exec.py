@@ -403,7 +403,7 @@ class TestToolLevelDetectionErrors:
 
     @pytest.mark.asyncio
     async def test_command_run_detection_failure_is_arg_error(self):
-        from tools.command import command as command_tool
+        from tools.command import run_command as command_tool
 
         async def fail_probe(host, remote_cmd, timeout):
             return {
@@ -423,7 +423,7 @@ class TestToolLevelDetectionErrors:
 
     @pytest.mark.asyncio
     async def test_command_detach_detection_failure_is_arg_error(self):
-        from tools.command import command as command_tool
+        from tools.command import run_command as command_tool
 
         async def fail_probe(host, remote_cmd, timeout):
             return {

@@ -38,6 +38,7 @@ from agent13.models import (
     fetch_models,
     format_model_list,
     print_model_list,
+    refresh_models,
     select_model,
 )
 from agent13.config import current_provider_name
@@ -112,24 +113,19 @@ from tools import ask_user as _ask_user_tool
 # Track if exit was triggered by Ctrl+C to show message after TUI closes
 _ctrl_c_pressed = False
 
-# Custom escape function that escapes ALL brackets for Textual markup
-# Both rich.markup.escape and textual.markup.escape only escape brackets
-# that match specific patterns (e.g., [a-z]), but Textual's parser fails
-# on brackets like [Showing...] with uppercase letters
+# Custom escape function for Textual markup. Both rich.markup.escape and
+# textual.markup.escape only escape brackets that match specific patterns
+# (e.g., [a-z]), but Textual's parser fails on brackets like [Showing...]
+# with uppercase letters - so escape every opening bracket.
+#
+# Only '[' is escaped, never ']': a stray ']' is inert in markup (only '['
+# opens a tag), and Textual unescapes '\[' but NOT '\]' - escaping both
+# leaves a visible backslash before every closing bracket (e.g. the
+# "MCP connected: ['web_research', ...\]" line).
 
 
 def escape_markup(text: str) -> str:
-    """Escape all brackets in text for safe use in Textual markup."""
-    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-
-
-def escape_markup_open(text: str) -> str:
-    """Escape only opening brackets.
-
-    Textual unescapes '\\[' but not '\\]', so escaping both leaves a visible
-    backslash in front of every closing bracket. Use this where the text
-    carries bracketed usage forms like '[-y]'.
-    """
+    """Escape text for safe use in Textual markup."""
     return text.replace("\\", "\\\\").replace("[", "\\[")
 
 
@@ -1994,6 +1990,10 @@ class AgentTUI(App):
         async def on_mcp_connecting(event: AgentEventData):
             if event.event != AgentEvent.MCP_CONNECTING:
                 return
+            # Flip the LEFT word to "mcp.." NOW: the run loop gates turns
+            # for the whole connect window, and "idle" there reads as
+            # "nothing is happening" (the 2026-12-23 video complaint).
+            self.update_status()
             asyncio.create_task(
                 self._write_system(
                     "[dim]MCP servers connecting…[/]",
@@ -3341,6 +3341,9 @@ class AgentTUI(App):
                 if duration is not None:
                     self.agent.last_turn_duration = duration
                     self.agent.last_turn_end_time = time.time()
+                    # All-time history: the same pause-excluded duration,
+                    # additive across the session thread (persisted in saves).
+                    self.agent.alltime_processing_seconds += duration
         elif status == "paused":
             self.processing = False
             # Clear the polite-waiting overlay — covers a /pause that took
@@ -3623,6 +3626,7 @@ class AgentTUI(App):
             chain_used=getattr(agent, "auto_context_chain_used", 0),
             turn_count=sum(1 for m in agent.messages if is_turn_start(m)),
             mcp_connected=bool(agent.mcp and agent.mcp.is_connected()),
+            mcp_connecting=bool(agent.mcp and agent.mcp.connecting),
             journal_mode=agent.journal_mode,
             polite_interval=(
                 int(agent.polite_lock.interval)
@@ -3845,11 +3849,8 @@ class AgentTUI(App):
         the line and refreshes an open queue pane, whose markers just moved.
         """
         line = promote_latest(self.agent, interrupt)
-        # escape_markup_open, not _write_system's default: the line carries a
-        # bracketed tag ("[steer]"), and escaping both brackets leaves a
-        # visible backslash before the "]".
         asyncio.create_task(
-            self._write_system(escape_markup_open(line), escape_text=False)
+            self._write_system(escape_markup(line), escape_text=False)
         )
         if self._info_pane_mode == "queue":
             self.call_later(self._show_queue)
@@ -3969,11 +3970,24 @@ class AgentTUI(App):
             colour = "yellow"
         else:
             colour = "green"
-        self._update_info_content(f"[{colour}]{escape_markup_open(result.message)}[/]")
+        self._update_info_content(f"[{colour}]{escape_markup(result.message)}[/]")
         if result.pane:
             self._info_pane_mode = result.pane
         if result.refresh_status:
             self.update_status()
+
+    async def _run_model_command(self, args: str) -> None:
+        """Refresh the model list from the provider, then run /model.
+
+        The shared handler resolves against ``agent.available_models``;
+        refreshing first keeps a numbered pick honest when the backend's
+        list changed since startup. A failed refresh keeps the cache.
+        """
+        await refresh_models(self.agent)
+        result = run_command("model", self.agent, args)
+        if result is not None:
+            if not self._run_command_follow_up(result, args):
+                self._render_command_result(result, args)
 
     def _handle_command(self, cmd: str) -> None:
         """Handle slash commands."""
@@ -3986,6 +4000,16 @@ class AgentTUI(App):
             return
         command = parts[0].lower()
         args = parts[1] if len(parts) > 1 else ""
+
+        # /model resolves numbers and partial names against the cached
+        # model list, which is only filled at startup / on /provider
+        # switch. Refresh it from the provider first - otherwise a backend
+        # whose list changed since then hands /model <number> the wrong
+        # model. Async, so it runs as a task; a failed fetch keeps the
+        # cache and /model still runs.
+        if command == "model":
+            asyncio.create_task(self._run_model_command(args))
+            return
 
         # Shared commands run from the registry. The chain below covers the
         # ones this front-end implements itself (screen, input, widgets).
@@ -4139,7 +4163,7 @@ class AgentTUI(App):
                     f"  [yellow]/{entry.name}[/] - {escape_markup(entry.description)}"
                 )
                 for detail in entry.detail:
-                    lines.append(f"      [dim]{escape_markup_open(detail)}[/]")
+                    lines.append(f"      [dim]{escape_markup(detail)}[/]")
             lines.append("")
         lines.extend(
             [
@@ -4270,7 +4294,15 @@ class AgentTUI(App):
                 self.agent.resume()
             self.agent.request_continue_incomplete()
             self.update_status()
-            self._update_info_content("[green]Continuing incomplete turn...[/]")
+            if self.agent.mcp is not None and self.agent.mcp.connecting:
+                # The run loop gates the turn until connect_all returns -
+                # say so, or this reads as "nothing happened".
+                self._update_info_content(
+                    "[yellow]Waiting for MCP connection - the turn starts "
+                    "when it completes[/]"
+                )
+            else:
+                self._update_info_content("[green]Continuing incomplete turn...[/]")
             return
 
         if self.agent.pause_state == PauseState.RUNNING:
@@ -4342,7 +4374,7 @@ class AgentTUI(App):
 
         ok, message = await run_mcp_action(self.agent, action)
         colour = "green" if ok else "red"
-        self._update_info_content(f"[{colour}]{escape_markup_open(message)}[/]")
+        self._update_info_content(f"[{colour}]{escape_markup(message)}[/]")
         self.update_status()
 
     async def _run_mcp_configure(self) -> None:

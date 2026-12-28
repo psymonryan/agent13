@@ -274,7 +274,7 @@ Arguments are coerced from JSON types to Python types using the function's type 
 
 | Tool            | Purpose                                          |
 | --------------- | ------------------------------------------------ |
-| `command`       | Execute shell commands with sandboxing           |
+| `run_command`   | Execute shell commands with sandboxing           |
 | `read_file`     | Read files with structure awareness              |
 | `write_file`    | Create new files                                 |
 | `edit_file`     | Modify existing files (line-based and AST-based) |

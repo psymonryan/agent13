@@ -60,6 +60,7 @@ class StatusSnapshot:
     chain_used: int = 0
     turn_count: int = 0
     mcp_connected: bool = False
+    mcp_connecting: bool = False  # connect_all in flight (startup or reload)
     journal_mode: bool = False
     polite_interval: int | None = None
     devel_mode: bool = False
@@ -101,6 +102,12 @@ def status_text(snap: StatusSnapshot) -> str:
         text = "stopped"
     elif snap.is_paused:
         text = "paused"
+    elif snap.mcp_connecting and not snap.processing:
+        # The run loop gates turns while connect_all is in flight, so the
+        # agent ISN'T idle - the left word is what the eye reads, and
+        # "idle" there was the whole complaint (video, 2026-12-23). A
+        # mid-turn reload keeps showing "processing": the turn is real.
+        text = "mcp.."
     else:
         text = snap.agent_status
     if snap.polite_wait_elapsed is not None:

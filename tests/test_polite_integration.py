@@ -119,7 +119,7 @@ def _make_agent(server, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-async def _wait_for_lock_released(lock, timeout: float = 5.0) -> bool:
+async def _wait_for_lock_released(lock, timeout: float = 15.0) -> bool:
     """Wait for the lock to be acquired then released, or timeout.
 
     Fixed sleeps are inherently flaky across platforms (the mock LLM
@@ -130,6 +130,13 @@ async def _wait_for_lock_released(lock, timeout: float = 5.0) -> bool:
     then observe it released (the turn's ``finally`` has run) — polling
     only for "not held" would return True instantly before the turn even
     begins acquiring.
+
+    The budget is 15 s, not 5: the FIRST turn in a fresh process pays two
+    cold-start costs on Windows - ``get_all_tools`` imports the whole tools
+    package (~2.5 s under Defender) and the first AsyncOpenAI call builds
+    its client (~2.7 s). Measured on c181 2026-12-26: 5.1-5.8 s for that
+    first turn, which is a budget problem, not a lock problem - the lock was
+    acquired at 0.00 s and released 0.16 s after the first token.
     """
     deadline = time.monotonic() + timeout
 
@@ -217,7 +224,7 @@ async def test_polite_agent_acquires_and_releases(mock_server, isolated_config):
     # Wait for the turn to actually complete and release the lock.
     # Polling (rather than a fixed sleep) is deterministic across platforms:
     # the mock LLM round-trip timing varies between macOS and Windows CI.
-    released = await _wait_for_lock_released(agent.polite_lock, timeout=5.0)
+    released = await _wait_for_lock_released(agent.polite_lock, timeout=15.0)
     agent.stop()
     await asyncio.sleep(0.1)
 
@@ -472,7 +479,7 @@ async def test_lock_released_on_error(mock_server, isolated_config):
     # Wait for the turn to actually error out and release the lock.
     # Polling is deterministic across platforms (fixed sleeps are flaky
     # on Windows CI where the mock round-trip is slower).
-    released = await _wait_for_lock_released(agent.polite_lock, timeout=5.0)
+    released = await _wait_for_lock_released(agent.polite_lock, timeout=15.0)
 
     # The lock should be released despite the error
     assert released, "lock should be released after error"
@@ -849,7 +856,7 @@ async def test_delete_then_next_item_proceeds(mock_server, isolated_config):
     # Release lock — agent acquires, sees first item is gone, releases,
     # then loops and acquires for the second item.
     holder.polite_lock.release()
-    released = await _wait_for_lock_released(agent.polite_lock, timeout=5.0)
+    released = await _wait_for_lock_released(agent.polite_lock, timeout=15.0)
     assert released, "lock should be acquired and released for second item"
 
     # The second item should have been processed
@@ -1253,7 +1260,7 @@ async def test_lock_released_on_simple_turn(mock_server, isolated_config):
     task = asyncio.create_task(agent.run())
 
     # Wait for turn to complete
-    released = await _wait_for_lock_released(agent.polite_lock, timeout=5.0)
+    released = await _wait_for_lock_released(agent.polite_lock, timeout=15.0)
     assert released, "lock should be acquired and released"
 
     assert coll.has(AgentEvent.POLITE_ACQUIRED), "should have acquired the lock"
@@ -1301,7 +1308,7 @@ async def test_lock_safety_net_on_error(mock_server, isolated_config):
     task = asyncio.create_task(agent.run())
 
     # Wait for the turn to error out and release the lock
-    released = await _wait_for_lock_released(agent.polite_lock, timeout=5.0)
+    released = await _wait_for_lock_released(agent.polite_lock, timeout=15.0)
     assert released, "lock should be released after error (safety net)"
 
     agent.stop()

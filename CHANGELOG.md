@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] - 2026-12-28
+
+### Added
+
+- **Total Processing** - `/status` shows a Total Processing block. It gives the processing time, the turn count and the token count for this session. It also gives the same totals for all sessions. The save file carries the all-time totals. Pause time is not counted. The line "run time" is now "uptime".
+- **MCP status while connecting** - the status bar shows `mcp..` while the MCP servers connect.
+
+### Fixed
+
+- Reasoning text and the answer no longer run together on one line in plain-text mode (`--pretty off`). A blank line and a label always separate them.
+- `/model` now gets the model list from the provider before it shows or selects models. This means newly added models can be selected without restarting agent13.
+- The MCP connected message no longer shows a backslash before the closing bracket.
+- A tool call that misses an argument now names the missing argument and lists the arguments that arrived.
+- Cancelling the ask-user panel now ends the turn correctly.
+- The Other field in the ask-user panel has a text cursor. You can move the cursor and edit the text. (and paste into it)
+
+### Changed
+
+- The command tool is now named `run_command`. This is less confusing for smaller models based on the evidence from hundreds of runs.
+- The central pins file is no longer read. Pins are stored in the project file only.
+
 ## [0.7.2] - 2026-12-20
 
 ### Added

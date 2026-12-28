@@ -103,7 +103,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Install the latest release:
 
 ```bash
-uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.2/agent13-0.7.2-py3-none-any.whl
+uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.3/agent13-0.7.3-py3-none-any.whl
 ```
 
 ### Uninstall Agent13
@@ -632,7 +632,7 @@ Cap the size of a single tool result's text so one huge output can't blow up the
 max_result_chars = 30000   # 0 = disable bounding
 ```
 
-When a tool result's text exceeds the cap, the FULL text is written to a file in the platform temp dir (`agent13_tool_output/...`) and the model receives the first 15,000 chars + a marker + the last 15,000 chars. The marker names the spill file so the model can read the middle back - `read_file` for multi-line output, or `command` + `grep` for a single-line JSON payload. Multi-line output is cut on line boundaries; a single-line payload (a JSON envelope's escaped `stdout`) is cut in place so the JSON structure stays intact.
+When a tool result's text exceeds the cap, the FULL text is written to a file in the platform temp dir (`agent13_tool_output/...`) and the model receives the first 15,000 chars + a marker + the last 15,000 chars. The marker names the spill file so the model can read the middle back - `read_file` for multi-line output, or `run_command` + `grep` for a single-line JSON payload. Multi-line output is cut on line boundaries; a single-line payload (a JSON envelope's escaped `stdout`) is cut in place so the JSON structure stays intact.
 
 A tool can override the global cap by declaring `max_result_chars` on its function (`@tool(max_result_chars=...)`); the per-tool value wins when present.
 
@@ -726,7 +726,7 @@ settings, and `/status` shows the effective value.
 Some models write a tool call into their **reasoning** text instead of using the
 standard `tool_calls` field. Agent13 can look for those and act on them - but the
 detection is a heuristic, and it can act on a tool the model only *discussed*:
-one real misfire ran `command` with no arguments at all. So it reports rather
+one real misfire ran `run_command` with no arguments at all. So it reports rather
 than executes.
 
 ```toml
@@ -795,7 +795,7 @@ OPENAI_API_KEY=sk-project-key
 
 | Tool            | Description                                                                                                     |
 | --------------- | --------------------------------------------------------------------------------------------------------------- |
-| `command`       | Execute shell commands with sandbox enforcement                                                                 |
+| `run_command`   | Execute shell commands with sandbox enforcement                                                                 |
 | `read_file`     | Read file contents - skim (symbols), raw (lines), or offset/limit                                               |
 | `write_file`    | Write content to files (fails if exists unless `overwrite=True`)                                                |
 | `edit_file`     | Line-based editing (replace, append, prepend, delete, rollback) and AST-based edits                             |
@@ -994,10 +994,10 @@ the config default (`permissive-open` unless configured otherwise) applies;
 with no devel pin, devel mode is off.
 
 **Upgrading from an older version.** Pins used to live in one central
-`~/.agent13/pins.toml`, keyed by the absolute project path. The first start in
-a project moves its entries into the project's own file - the central entry is
-removed only after the local file has been written - so existing pins keep
-working, and a project you never revisit is left untouched.
+`~/.agent13/pins.toml`, keyed by the absolute project path. Version 0.7.2
+moved each project's entries into its own file on first start; the central
+file is no longer read. If you skip 0.7.2, re-pin your settings in each
+project.
 
 ## Session Management
 

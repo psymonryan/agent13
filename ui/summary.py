@@ -26,7 +26,7 @@ DEFAULT_BUDGET = 48
 #: Which argument carries the "what" for the tools that matter, in priority
 #: order. Anything not listed falls back to the first short string argument.
 _TOOL_WHAT_KEYS = {
-    "command": ("command",),
+    "run_command": ("command",),
     "read_file": ("filepath",),
     "write_file": ("filepath",),
     "edit_file": ("filepath",),
@@ -52,7 +52,7 @@ def _scalar_text(value: bool | int | float) -> str:
 def tool_what(name: str, arguments: dict | None) -> str:
     """The untruncated one-line "what" for a tool call ('' if none).
 
-    ``command`` -> the command string; ``read_file``/``write_file``/``edit_file``
+    ``run_command`` -> the command string; ``read_file``/``write_file``/``edit_file``
     -> the filepath; else the first short string argument; else the first short
     scalar (bool/int/float) argument; '' when there is nothing worth showing
     (a name-only header).

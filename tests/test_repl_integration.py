@@ -86,7 +86,7 @@ class _StartupEOFError(Exception):
         )
 
 
-def _spawn_repl_with_retry(provider, model, env, timeout=30, retries=1,
+def _spawn_repl_with_retry(provider, model, env, timeout=90, retries=1,
                            extra_args=None):
     """Spawn a REPL and wait for its first prompt, retrying on startup EOF.
 
@@ -129,7 +129,7 @@ def _spawn_repl_with_retry(provider, model, env, timeout=30, retries=1,
     )
 
 
-def spawn_repl(env, timeout=30):
+def spawn_repl(env, timeout=90):
     """Spawn a REPL process with the given environment.
 
     Returns a process handle ready for interaction.
@@ -150,8 +150,12 @@ def get_output_since_prompt(proc):
     return proc.before or ""
 
 
-def wait_for_prompt(proc, timeout=10):
-    """Wait for the > prompt to appear."""
+def wait_for_prompt(proc, timeout=30):
+    """Wait for the > prompt to appear.
+
+    30 s, not 10: on the 5 GB Windows CI box the REPL can take a while to
+    re-emit the prompt after a command under full-suite load.
+    """
     proc.expect(r">", timeout=timeout)
 
 
@@ -925,7 +929,7 @@ api_key = "test-key"
     return env
 
 
-def spawn_multi_model_repl(env, timeout=30):
+def spawn_multi_model_repl(env, timeout=90):
     """Spawn a REPL with multi-model server."""
     return _spawn_repl_with_retry(
         "test_multi", "alpha-model", env, timeout=timeout
@@ -1042,7 +1046,7 @@ class TestStatusSections:
             proc.sendline("/status")
             proc.expect("Session", timeout=10)
             proc.expect("status:", timeout=5)
-            proc.expect("run time:", timeout=5)
+            proc.expect("uptime:", timeout=5)
             proc.expect("cwd:", timeout=5)
             wait_for_prompt(proc)
         finally:

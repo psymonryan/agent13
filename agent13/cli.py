@@ -49,7 +49,6 @@ from agent13.pins import (
     get_pinned_tool_calls_in_reasoning,
     get_pinned_toolview,
     get_tool_pins,
-    migrate_project_pins,
 )
 from agent13.skills import SkillManager, sync_default_skills
 from agent13.snippets import SnippetManager
@@ -224,24 +223,47 @@ async def run_batch_with_display(
             display.complete_response()
 
     else:
-        # Simple mode - just print raw text
+        # Simple mode - plain text with section labels. Reasoning and
+        # content are separated on every transition (models interleave
+        # them), so neither ever glues onto the other's line.
         response_started = False
+        in_reasoning = False
 
         async def on_token(text: str):
-            nonlocal response_started
-            if not response_started:
+            nonlocal response_started, in_reasoning
+            if in_reasoning:
+                # Reasoning block ended mid-answer: end its line, leave a
+                # blank line, and re-open the answer.
+                print()
+                print()
+                print("Assistant:")
+                in_reasoning = False
+                response_started = True
+            elif not response_started:
                 print()  # Start response on new line
+                print("Assistant:")
                 response_started = True
             print(text, end="", flush=True)
 
         async def on_reasoning(text: str):
+            nonlocal in_reasoning
+            if not in_reasoning:
+                if response_started:
+                    print()
+                    print()
+                print("Thinking: ", end="", flush=True)
+                in_reasoning = True
             print(text, end="", flush=True)
 
         async def on_tool_call(name: str, arguments: dict):
+            nonlocal in_reasoning
+            in_reasoning = False
             args_str = json.dumps(arguments)
             print(f"\n[Tool: {name}({args_str})]")
 
         async def on_tool_result(result: str):
+            nonlocal in_reasoning
+            in_reasoning = False
             display_result = result[:200] + "..." if len(result) > 200 else result
             print(f"[Result: {display_result}]")
 
@@ -827,12 +849,6 @@ Provider names are read from ~/.agent13/config.toml
                 file=sys.stderr,
             )
             sys.exit(1)
-
-    # Pins live in the project's own .agent13/pins.toml. A project first
-    # started on the old central store is migrated here - before any pin is
-    # read below - so the whole run sees one store. Non-fatal on failure: the
-    # central fallback read keeps the pins working.
-    migrate_project_pins()
 
     # Set sandbox mode if specified
     if args.sandbox:

@@ -153,6 +153,33 @@ class TestSmallSegments:
         assert seg_jnl(snap()) == ""
         assert seg_jnl(snap(journal_mode=True)) == " | jnl: on"
 
+    def test_mcp_connecting_has_no_segment(self):
+        """The right side never shows a connecting state (removed 2026-12-23:
+        the eye reads the LEFT word, the segment was invisible in practice -
+        video evidence). Connecting lives in status_text, pinned below."""
+        assert seg_mcp(snap(mcp_connecting=True)) == ""
+        # A reload while some servers are connected still shows 'on' -
+        # connecting no longer has a right-side presence at all.
+        assert seg_mcp(snap(mcp_connecting=True, mcp_connected=True)) == " | mcp: on"
+
+    def test_status_text_shows_mcp_while_connecting(self):
+        """The run loop gates turns while connect_all is in flight, so the
+        agent is NOT idle - the left word says 'mcp..' (dots = in progress;
+        user decision 2026-12-23, replacing the removed right-side
+        segment)."""
+        assert status_text(snap(mcp_connecting=True)) == "mcp.."
+
+    def test_status_text_connecting_does_not_override_processing(self):
+        """A mid-turn reload connects in the background; the turn is real,
+        so the word stays 'processing'."""
+        s = snap(mcp_connecting=True, processing=True, agent_status="processing")
+        assert status_text(s) == "processing"
+
+    def test_status_text_pause_and_stop_beat_connecting(self):
+        assert status_text(snap(mcp_connecting=True, is_pausing=True)) == "pausing"
+        assert status_text(snap(mcp_connecting=True, is_paused=True)) == "paused"
+        assert status_text(snap(mcp_connecting=True, agent_stopped=True)) == "stopped"
+
     def test_pol(self):
         assert seg_pol(snap()) == ""
         assert seg_pol(snap(polite_interval=30)) == " | pol: 30"

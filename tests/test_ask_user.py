@@ -267,6 +267,8 @@ class TestTool:
         ask_user.set_bridge(bridge)
         out = await ask_user.ask_user("Q?", OPTIONS, False, _rec([0]))
         assert out["cancelled"] is True
+        # The marker the turn loop reads to END the turn on a cancel.
+        assert out["end_turn"] is True
 
     async def test_presented(self):
         async def bridge(request):

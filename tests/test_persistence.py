@@ -610,6 +610,41 @@ class TestSaveLoadContext:
         # session_date should remain unchanged (not overwritten with None)
         assert agent.session_date == "2026-07-29"
 
+    def test_alltime_processing_round_trip(self, tmp_path):
+        """The all-time history lives in the save: save writes it, load
+        restores it - and CLOBBERS the pre-load value (the save IS the
+        session's history; loading a different save switches it)."""
+        path = tmp_path / "test.ctx"
+        agent = _make_agent_stub(
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        agent.alltime_processing_seconds = 3725.5
+        save_context(agent, path)
+
+        agent2 = _make_agent_stub()
+        agent2.alltime_processing_seconds = 99.0
+        ok, msg, _ = load_context(agent2, path)
+        assert ok is True
+        assert agent2.alltime_processing_seconds == 3725.5
+
+    def test_alltime_missing_in_old_save_starts_at_zero(self, tmp_path):
+        """Old saves predate the field: the history starts at 0, and a
+        pre-load value is still clobbered."""
+        import json
+
+        path = tmp_path / "old.ctx"
+        path.write_text(json.dumps({
+            "version": 1,
+            "model": "test",
+            "system_prompt": "",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        agent = _make_agent_stub()
+        agent.alltime_processing_seconds = 55.0
+        ok, msg, _ = load_context(agent, path)
+        assert ok is True
+        assert agent.alltime_processing_seconds == 0.0
+
     def test_load_missing_file(self, tmp_path):
         agent = _make_agent_stub()
         ok, msg, incomplete = load_context(agent, tmp_path / "nope.ctx")

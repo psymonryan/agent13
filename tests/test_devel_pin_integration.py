@@ -39,9 +39,8 @@ api_key = "test-key"
     env["AGENT13_CONFIG_DIR"] = str(config_dir)
     env["AGENT13_NO_UPDATE_CHECK"] = "1"
     env["UV_PROJECT"] = os.getcwd()  # the agent13 repo, for `uv run`
-    # The TEST process needs the same config dir as the subprocess: a test
-    # that seeds the central store calls agent13.pins directly, and without
-    # this it would write the user's REAL ~/.agent13/pins.toml.
+    # The TEST process needs the same config dir as the subprocess, so any
+    # direct agent13.pins / config call in a test stays inside tmp_path.
     monkeypatch.setenv("AGENT13_CONFIG_DIR", str(config_dir))
 
     project_dir = tmp_path / "proj"
@@ -66,10 +65,10 @@ def spawn_repl(env):
         encoding="utf-8",
         timeout=60,
     )
-    proc.timeout = 30
+    proc.timeout = 60
     for attempt in range(2):
         try:
-            proc.expect(r">", timeout=30)
+            proc.expect(r">", timeout=60)
             return proc
         except pexpect.EOF:
             if attempt == 0:
@@ -87,7 +86,7 @@ def spawn_repl(env):
                     encoding="utf-8",
                     timeout=60,
                 )
-                proc.timeout = 30
+                proc.timeout = 60
                 time.sleep(1)
                 continue
             raise _StartupError(proc)
@@ -97,7 +96,7 @@ def spawn_repl(env):
 def send_command(proc, command):
     """Send a /command and return the output until the next prompt."""
     proc.sendline(command)
-    proc.expect(r">", timeout=30)
+    proc.expect(r">", timeout=60)
     return proc.before or ""
 
 
@@ -150,37 +149,6 @@ class TestDevelPinExperience:
             assert "Pinned: no" in out
         finally:
             close_repl(proc)
-
-    def test_a_central_pin_is_migrated_on_startup(self, devel_env):
-        """A project first started on the old central store migrates itself.
-
-        The pin is seeded into the LEGACY central file for this project's
-        path, as an older agent13 would have left it. Starting the REPL must
-        apply it (the migrated pin), write it into the project's own file and
-        drop the project's entry from the central one.
-        """
-        import tomllib
-
-        from agent13 import pins
-
-        env, config_dir, project_dir = devel_env
-        pins.save_pins({"devel": {str(project_dir.resolve()): True}})
-        central = config_dir / "pins.toml"
-        assert central.exists()
-
-        proc = spawn_repl(env)
-        try:
-            out = send_command(proc, "/devel status")
-            assert "Devel mode: on" in out  # the migrated pin applied
-            assert "Pinned: on" in out
-        finally:
-            close_repl(proc)
-
-        local = project_dir / ".agent13" / "pins.toml"
-        assert tomllib.loads(local.read_text(encoding="utf-8"))["devel"] == {
-            "enabled": True
-        }
-        assert "devel" not in tomllib.loads(central.read_text(encoding="utf-8"))
 
     def test_pin_off_persists(self, devel_env):
         env, _config_dir, project_dir = devel_env

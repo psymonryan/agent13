@@ -313,7 +313,7 @@ chain = {chain}
     return env
 
 
-def spawn_repl(env, timeout=30, extra_args=None):
+def spawn_repl(env, timeout=60, extra_args=None):
     args = ["run", "agent13", "test_mock", "--repl", "--model", "mock-model"]
     if extra_args:
         args += extra_args

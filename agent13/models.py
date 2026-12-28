@@ -7,6 +7,31 @@ import sys
 from openai import AsyncOpenAI
 
 
+async def refresh_models(agent) -> bool:
+    """Refresh ``agent.available_models`` from the provider.
+
+    The cache is otherwise populated only at startup and on /provider
+    switch, so a backend whose model list changed (oMLX restart, a model
+    added/removed) leaves /model resolving numbers and partial names
+    against a stale list - and a numbered pick then stores the WRONG
+    model name for every later turn. Front-ends call this before /model
+    so the listing and the selection both use the live list.
+
+    Returns True when a fresh non-empty list was installed. On any fetch
+    failure (or an empty response) the cached list is kept and False is
+    returned - /model must stay usable when the backend is briefly
+    unreachable.
+    """
+    try:
+        models = await fetch_models(agent.client)
+    except Exception:
+        return False
+    if not models:
+        return False
+    agent.available_models = models
+    return True
+
+
 async def fetch_models(client: AsyncOpenAI) -> list[str]:
     """Fetch available models from the API.
 

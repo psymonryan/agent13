@@ -219,7 +219,7 @@ def _spawn(env, extra_args=None):
         maxread=8192,
     )
     proc.timeout = 60
-    proc.expect(r">", timeout=30)
+    proc.expect(r">", timeout=60)
     banner = proc.before or ""
     return proc, banner
 

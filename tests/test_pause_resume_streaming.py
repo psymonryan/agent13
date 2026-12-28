@@ -73,15 +73,16 @@ def spawn_repl(repl_env):
         args=["run", "agent13", "test_mock", "--repl", "--model", "mock-model"],
         env=repl_env,
         encoding="utf-8",
-        timeout=30,
+        timeout=60,
         dimensions=(50, 200),
         maxread=4096,
     )
-    proc.timeout = 30
-    # 30s, matching the six sibling spawn_repl variants: on the Windows CI
-    # host (AV + uv/PowerShell cold starts) the initial prompt has arrived
-    # late enough to blow a tighter budget (see ci_remote.sh).
-    proc.expect(">", timeout=30)
+    proc.timeout = 60
+    # 60s, matching the sibling spawn_repl variants: on the Windows CI host
+    # (AV + uv/PowerShell cold starts) the initial prompt has arrived late
+    # enough to blow a tighter budget - measured 12.5-14.2 s idle and >30 s
+    # under full-suite load (see ci_remote.sh).
+    proc.expect(">", timeout=60)
     return proc
 
 

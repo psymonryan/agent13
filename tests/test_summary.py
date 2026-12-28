@@ -24,12 +24,12 @@ from ui.summary import (
 
 class TestToolWhat:
     def test_command_uses_the_command_string(self):
-        assert tool_what("command", {"command": "git log --oneline -5"}) == (
+        assert tool_what("run_command", {"command": "git log --oneline -5"}) == (
             "git log --oneline -5"
         )
 
     def test_command_collapses_newlines(self):
-        assert tool_what("command", {"command": "ls\npwd"}) == "ls pwd"
+        assert tool_what("run_command", {"command": "ls\npwd"}) == "ls pwd"
 
     def test_file_tools_use_the_filepath(self):
         args = {"filepath": "src/foo.py", "content": "x" * 200}
@@ -44,11 +44,11 @@ class TestToolWhat:
         assert tool_what("mystery_tool", {"blob": "x" * 200}) == ""
 
     def test_no_arguments_is_empty(self):
-        assert tool_what("command", None) == ""
-        assert tool_what("command", {}) == ""
+        assert tool_what("run_command", None) == ""
+        assert tool_what("run_command", {}) == ""
 
     def test_empty_string_value_is_skipped(self):
-        assert tool_what("command", {"command": "   "}) == ""
+        assert tool_what("run_command", {"command": "   "}) == ""
 
     def test_unknown_tool_falls_back_to_first_short_scalar(self):
         assert tool_what("square_number", {"x": 5}) == "5"

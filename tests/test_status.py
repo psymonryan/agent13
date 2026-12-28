@@ -334,6 +334,13 @@ class TestBuildStatus:
         assert build_status(StatusSource()).total_processing == "0s"
         assert build_status(StatusSource(total_processing_time=65)).total_processing == "1m 5s"
 
+    def test_alltime_processing_is_blank_at_zero(self):
+        assert build_status(StatusSource()).alltime_processing == "0s"
+        assert (
+            build_status(StatusSource(alltime_processing_seconds=11235)).alltime_processing
+            == "3h 7m 15s"
+        )
+
     def test_goal_line_is_carried_through(self):
         sd = build_status(StatusSource(goal_line="Grind: 2h left"))
         assert sd.goal_line == "Grind: 2h left"
@@ -527,6 +534,12 @@ class TestFromAgent:
         source = self._read(make_agent(), tracker=tracker)
         assert source.turn_count == 5
         assert source.total_processing_time == 120.0
+
+    def test_alltime_processing_from_agent(self):
+        agent = make_agent()
+        agent.alltime_processing_seconds = 4242.0
+        source = self._read(agent)
+        assert source.alltime_processing_seconds == 4242.0
 
     def test_no_tracker(self):
         source = self._read(make_agent(tracker=None))

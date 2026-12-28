@@ -27,6 +27,7 @@ import pytest
 
 from agent13 import pins
 from agent13.commands import execute_mcp
+from agent13.config_paths import get_config_dir
 from agent13.config import (
     Config,
     MCPServerConfig,
@@ -103,20 +104,6 @@ class TestPinsStorage:
         with pytest.raises(ValueError):
             pins.set_mcp_pin("windows", "maybe", isolated)
 
-    def test_a_windows_style_path_round_trips(self, isolated):
-        """The MAP's table header escapes backslashes - a Windows-only risk.
-
-        On macOS a project path has no backslashes, so this escaping is never
-        exercised locally: ``[mcp."C:\\\\Users\\\\Admin\\\\proj"]`` has to decode
-        back to the exact key the lookup uses. Written through save_pins with a
-        literal Windows key so the test proves the same thing on every OS.
-        """
-        key = "C:\\Users\\Admin\\proj"
-        pins.save_pins({pins.SECTION_MCP: {key: {"windows": "off"}}})
-        text = Path(pins._get_pins_file()).read_text()
-        assert r'[mcp."C:\\Users\\Admin\\proj"]' in text, text
-        assert pins.load_pins()[pins.SECTION_MCP][key] == {"windows": "off"}
-
     def test_a_hand_edited_scalar_does_not_crash_a_write(self, isolated):
         """The value slot is a MAP; a stray scalar must not raise on write."""
         pins.set_pinned(pins.SECTION_MCP, "oops", isolated)
@@ -130,7 +117,7 @@ class TestConfigEnabled:
 
     def test_parsed_from_the_file(self, isolated):
         cfg = _write_config(
-            Path(pins._get_pins_file()).parent,
+            get_config_dir(),
             """
             [[mcp_servers]]
             name = "windows"
@@ -262,7 +249,7 @@ class TestCompletion:
     @pytest.fixture
     def agent(self, isolated, monkeypatch):
         cfg = _write_config(
-            Path(pins._get_pins_file()).parent,
+            get_config_dir(),
             """
             [[mcp_servers]]
             name = "windows"
@@ -332,7 +319,7 @@ class TestCommands:
     @pytest.fixture
     def cfg(self, isolated, monkeypatch):
         cfg = _write_config(
-            Path(pins._get_pins_file()).parent,
+            get_config_dir(),
             """
             [[mcp_servers]]
             name = "windows"

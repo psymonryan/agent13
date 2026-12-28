@@ -38,6 +38,17 @@ class _Key:
         self.stopped = True
 
 
+class _Paste:
+    """The bits of a Textual paste event this widget reads."""
+
+    def __init__(self, text):
+        self.text = text
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+
 def _panel(mode="multi", options=None, **kwargs):
     options = options if options is not None else [Choice("alpha"), Choice("beta")]
     return SelectionPanel("Pick one", options, mode=mode, **kwargs)
@@ -173,13 +184,156 @@ class TestTyping:
     def test_backspace_only_edits_on_the_other_row(self):
         panel = _panel()
         panel.cursor = panel.other_index
-        panel.type_char("ab")
+        for ch in "ab":
+            panel.type_char(ch)
         panel.move(-1)
         panel.backspace()
         assert panel.text == "ab", "backspace on a row must not eat the text"
         panel.move(1)
         panel.backspace()
         assert panel.text == "a"
+
+
+class TestTextCursor:
+    """The Other buffer has a real insertion point (2026-12-23): left/right/
+    home/end move it, typing inserts AT it, ctrl+u / ctrl+w / delete kill
+    around it, and the caret renders there instead of pinned to the end."""
+
+    def _other(self, mode="multi"):
+        panel = _panel(mode=mode)
+        panel.cursor = panel.other_index
+        return panel
+
+    def test_typing_inserts_at_the_cursor(self):
+        panel = self._other()
+        for ch in "ac":
+            panel.type_char(ch)
+        panel.on_key(_Key("left"))
+        panel.type_char("b")
+        assert panel.text == "abc"
+        assert panel.text_cursor == 2
+
+    def test_left_right_move_and_clamp(self):
+        panel = self._other()
+        for ch in "abc":
+            panel.type_char(ch)
+        panel.on_key(_Key("left"))
+        panel.on_key(_Key("left"))
+        assert panel.text_cursor == 1
+        panel.on_key(_Key("left"))
+        panel.on_key(_Key("left"))
+        assert panel.text_cursor == 0, "clamped at 0"
+        panel.on_key(_Key("right"))
+        assert panel.text_cursor == 1
+        panel.on_key(_Key("end"))
+        assert panel.text_cursor == 3
+        panel.on_key(_Key("right"))
+        assert panel.text_cursor == 3, "clamped at len"
+
+    def test_home_and_ctrl_a_e_go_to_the_ends(self):
+        panel = self._other()
+        for ch in "abc":
+            panel.type_char(ch)
+        panel.on_key(_Key("home"))
+        assert panel.text_cursor == 0
+        panel.on_key(_Key("ctrl+e"))
+        assert panel.text_cursor == 3
+        panel.on_key(_Key("ctrl+a"))
+        assert panel.text_cursor == 0
+
+    def test_ctrl_u_kills_before_the_cursor(self):
+        panel = self._other()
+        for ch in "abc":
+            panel.type_char(ch)
+        panel.on_key(_Key("left"))
+        panel.on_key(_Key("ctrl+u"))
+        assert panel.text == "c"
+        assert panel.text_cursor == 0
+
+    def test_ctrl_u_with_nothing_before_does_nothing(self):
+        panel = self._other()
+        for ch in "ab":
+            panel.type_char(ch)
+        panel.on_key(_Key("home"))
+        panel.on_key(_Key("ctrl+u"))
+        assert panel.text == "ab"
+
+    def test_ctrl_w_kills_the_word_before_the_cursor(self):
+        panel = self._other()
+        for ch in "hello world":
+            panel.type_char(ch)
+        panel.on_key(_Key("ctrl+w"))
+        assert panel.text == "hello "
+        assert panel.text_cursor == 6
+        panel.on_key(_Key("ctrl+w"))
+        assert panel.text == ""
+
+    def test_ctrl_w_spans_trailing_spaces(self):
+        panel = self._other()
+        for ch in "foo bar baz  ":
+            panel.type_char(ch)
+        # cursor at 13: eat the two spaces AND "baz"
+        panel.on_key(_Key("ctrl+w"))
+        assert panel.text == "foo bar "
+        assert panel.text_cursor == 8
+
+    def test_backspace_deletes_before_the_cursor(self):
+        panel = self._other()
+        for ch in "abc":
+            panel.type_char(ch)
+        panel.on_key(_Key("left"))
+        panel.on_key(_Key("backspace"))
+        assert panel.text == "ac"
+        assert panel.text_cursor == 1
+
+    def test_backspace_at_zero_deletes_nothing(self):
+        panel = self._other()
+        for ch in "a":
+            panel.type_char(ch)
+        panel.on_key(_Key("home"))
+        panel.on_key(_Key("backspace"))
+        assert panel.text == "a"
+
+    def test_delete_key_removes_at_the_cursor(self):
+        panel = self._other()
+        for ch in "abc":
+            panel.type_char(ch)
+        panel.on_key(_Key("home"))
+        panel.on_key(_Key("delete"))
+        assert panel.text == "bc"
+        assert panel.text_cursor == 0
+
+    def test_paste_joins_newlines_with_a_space(self):
+        panel = self._other()
+        panel.on_paste(_Paste("hello\nworld"))
+        assert panel.text == "hello world"
+        panel.on_paste(_Paste("a\r\nb"))
+        assert panel.text == "hello worlda b"
+
+    def test_paste_lands_at_the_cursor(self):
+        panel = self._other()
+        for ch in "ac":
+            panel.type_char(ch)
+        panel.on_key(_Key("left"))
+        panel.on_paste(_Paste("b"))
+        assert panel.text == "abc"
+
+    def test_caret_renders_at_the_insertion_point(self):
+        panel = self._other()
+        for ch in "abc":
+            panel.type_char(ch)
+        panel.on_key(_Key("left"))
+        assert "ab[/cyan]▌[cyan]c" in panel._render_other()
+
+    def test_editing_keys_are_inert_off_the_other_row(self):
+        panel = _panel()
+        panel.cursor = 0  # a choice row
+        for ch in "ab":
+            panel.type_char(ch)
+        assert panel.text == ""
+        ev = _Key("ctrl+u")
+        panel.on_key(ev)
+        assert not ev.stopped or panel.text == ""
 
 
 class TestAnswer:
@@ -622,6 +776,39 @@ class TestTypingInOther:
         panel.type_char("x")
         assert panel.options[0].selected
         assert panel.answer() == {"selected": ["alpha"], "text": "x"}
+
+
+class TestPastingInOther:
+    """The 2026-12-21 bug: cmd-V into Other did nothing, and so did the
+    voice utility (it fills the paste buffer and simulates cmd-V). A terminal
+    paste arrives as ONE Textual Paste event - bracketed-paste markers are
+    parsed before the widget sees anything - and the panel only listened for
+    keystrokes, so the event was dropped."""
+
+    def test_paste_types_into_other(self):
+        panel = _panel(initial=2)
+        assert panel.on_other
+        panel.on_paste(_Paste("hello"))
+        assert panel.text == "hello"
+
+    def test_paste_joins_newlines_with_spaces(self):
+        """A row renders as one line: newlines (and CRs) become SPACES -
+        dropping them ran the words together (2026-12-23)."""
+        panel = _panel(initial=2)
+        panel.on_paste(_Paste("first\nsecond\r\nthird"))
+        assert panel.text == "first second third"
+
+    def test_paste_outside_other_is_dropped(self):
+        panel = _panel(initial=0)  # on the first choice, not Other
+        assert not panel.on_other
+        panel.on_paste(_Paste("nope"))
+        assert panel.text == ""
+
+    def test_paste_is_stopped_so_it_never_leaks(self):
+        panel = _panel(initial=2)
+        event = _Paste("x")
+        panel.on_paste(event)
+        assert event.stopped
 
 
 class TestMoreBelowCue:

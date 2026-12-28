@@ -149,6 +149,80 @@ class TestRichDisplay:
         display.start_response()
         assert display._in_content is True
 
+    def _drive(self, collapsed, events):
+        """Drive a non-pretty display through an event sequence.
+
+        Mirrors the REPL's handlers: start_response() on the first token of
+        a stream, then add_token per token.
+        """
+        buf = StringIO()
+        display = RichDisplay(
+            console=Console(file=buf, width=100, force_terminal=False),
+            pretty=False,
+            reasoning_collapsed=collapsed,
+        )
+        for kind, text in events:
+            if kind == "reasoning":
+                display.add_reasoning(text)
+            elif kind == "token":
+                if not display._in_content:
+                    display.start_response()
+                display.add_token(text)
+            elif kind == "tool":
+                display.show_tool_call(text, {})
+            elif kind == "complete":
+                display.complete_response()
+        return buf.getvalue()
+
+    def test_interleaved_reasoning_separated_expanded(self):
+        """Content -> reasoning -> content must not run together.
+
+        Models interleave reasoning_content and content; the reasoning
+        block gets a blank line + Thinking: and the resumed answer a
+        blank line + Assistant: header.
+        """
+        out = self._drive(
+            False,
+            [
+                ("token", "First "),
+                ("reasoning", "hmm"),
+                ("token", "second."),
+                ("complete", ""),
+            ],
+        )
+        assert "First Thinking" not in out
+        assert "hmmsecond" not in out
+        assert "First \n\nThinking: hmm" in out
+        assert "hmm\n\nAssistant:\nsecond." in out
+
+    def test_interleaved_reasoning_separated_folded(self):
+        """Folded reasoning arriving after content flushes on its own line."""
+        out = self._drive(
+            True,
+            [
+                ("token", "First "),
+                ("reasoning", "hmm"),
+                ("token", "second."),
+                ("complete", ""),
+            ],
+        )
+        assert "First second" not in out
+        assert "First \n\nThoughts: hmm\nsecond." in out
+
+    def test_reasoning_then_tool_call_separated(self):
+        """A tool line after reasoning starts on its own line."""
+        out = self._drive(
+            False,
+            [
+                ("reasoning", "think"),
+                ("tool", "read_file"),
+                ("token", "answer"),
+                ("complete", ""),
+            ],
+        )
+        assert "think⚙" not in out
+        assert "think\n⚙ read_file" in out
+
     def test_show_tool_call_pretty(self):
         """Should show tool call in panel in pretty mode."""
         console = MagicMock(spec=Console)
@@ -438,31 +512,31 @@ class TestCollapsedDisplay:
         console.size.width = 100
         display = RichDisplay(console=console, pretty=True)
 
-        display.show_tool_call("command", {"command": "ls -la"}, seq=1)
+        display.show_tool_call("run_command", {"command": "ls -la"}, seq=1)
 
-        assert self._printed(console) == ["[dim]⚙ command 1: ls -la[/]"]
+        assert self._printed(console) == ["[dim]⚙ run_command 1: ls -la[/]"]
 
     def test_folded_tool_call_line_without_seq_is_unnumbered(self):
         console = MagicMock(spec=Console)
         console.size.width = 100
         display = RichDisplay(console=console, pretty=True)
 
-        display.show_tool_call("command", {"command": "ls -la"})
+        display.show_tool_call("run_command", {"command": "ls -la"})
 
-        assert self._printed(console) == ["[dim]⚙ command: ls -la[/]"]
+        assert self._printed(console) == ["[dim]⚙ run_command: ls -la[/]"]
 
     def test_folded_tool_call_seq_shrinks_the_what_budget(self):
         """'⚙ name N: ' is wider than '⚙ name: ', so the hint truncates earlier."""
         console = MagicMock(spec=Console)
-        console.size.width = 40
+        console.size.width = 60
         display = RichDisplay(console=console, pretty=True)
         long_cmd = "command" * 20
 
-        display.show_tool_call("command", {"command": long_cmd}, seq=1)
+        display.show_tool_call("run_command", {"command": long_cmd}, seq=1)
         numbered = self._printed(console)[0]
         console.print.call_args_list.clear()
 
-        display.show_tool_call("command", {"command": long_cmd})
+        display.show_tool_call("run_command", {"command": long_cmd})
         unnumbered = self._printed(console)[0]
 
         assert "…" in numbered and "…" in unnumbered

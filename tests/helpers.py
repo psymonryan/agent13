@@ -45,6 +45,59 @@ def spawn_process(command, args=None, env=None, encoding="utf-8", timeout=30,
         proc = PopenSpawn(cmd_str, encoding=encoding, codec_errors="replace",
                           timeout=timeout, env=env)
 
+        # Kill the WHOLE tree, not just the direct child: the command is
+        # `uv run agent13 ...`, so proc.proc is uv and the REPL is its
+        # grandchild. terminate() on uv leaves the REPL alive, and its stdin
+        # pipe is still held open by pytest, so it never sees EOF and leaks
+        # until pytest exits. Measured on c181 2026-12-26: 8 leaked REPLs
+        # after 17 min of one file, 31 during a full run - on the 5 GB box
+        # that drove the suite from ~22 min to 59:48 and produced 18 pexpect
+        # prompt timeouts that all passed when re-run alone.
+        def _kill_tree():
+            uv_pid = proc.proc.pid
+            try:
+                import psutil
+
+                parent = psutil.Process(uv_pid)
+                children = parent.children(recursive=True)
+                for child in children:
+                    try:
+                        child.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+                parent.kill()
+            except Exception:
+                try:
+                    proc.proc.terminate()
+                except Exception:
+                    pass
+            # uv may ALREADY be gone (the REPL exited on /quit, so uv exited
+            # first) - then its children cannot be found by walking down from
+            # uv, but they still carry uv's PID as their parent. Sweep for
+            # them: without this the orphaned REPLs accumulate (11 alive
+            # mid-run, measured on c181 2026-12-26).
+            try:
+                import psutil
+
+                for p in psutil.process_iter(["pid", "ppid", "cmdline"]):
+                    try:
+                        cmdline = p.info["cmdline"] or []
+                        if p.info["ppid"] == uv_pid and any(
+                            "agent13" in part for part in cmdline
+                        ):
+                            p.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+            except Exception:
+                pass
+            # Reap the direct child so Popen.__del__ has nothing left to poll:
+            # without this the GC'd Popen raises OSError WinError 6 ("The
+            # handle is invalid") as a PytestUnraisableExceptionWarning.
+            try:
+                proc.proc.wait(timeout=5)
+            except Exception:
+                pass
+
         # PopenSpawn lacks .close() and .sendcontrol() that pexpect.spawn has.
         # .close(force) mirrors pexpect.spawn.close(force=False):
         #   force=False -> send EOF then terminate the underlying subprocess.
@@ -52,15 +105,18 @@ def spawn_process(command, args=None, env=None, encoding="utf-8", timeout=30,
         # .sendcontrol(c) -> send the control character (Ctrl+C = \x03, Ctrl+D = \x04, etc).
         def _close(force=False):
             if not force:
-                proc.sendeof()
-            proc.proc.terminate()
+                try:
+                    proc.sendeof()
+                except OSError:
+                    pass
+            _kill_tree()
         proc.close = _close
 
         # PopenSpawn also lacks .terminate() that pexpect.spawn has (tests call
         # proc.terminate(force=True) in finally blocks). Mirror pexpect.spawn's
         # terminate: stop the underlying subprocess.
         def _terminate(force=False):
-            proc.proc.terminate()
+            _kill_tree()
         proc.terminate = _terminate
         _orig_sendcontrol = getattr(proc, 'sendcontrol', None)
         if _orig_sendcontrol is None:

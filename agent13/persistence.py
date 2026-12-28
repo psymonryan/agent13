@@ -389,6 +389,13 @@ def save_context(agent: "Agent", path: Path | str) -> None:
         # Session-lifetime degenerate-nudge total (additive - absent in older
         # saves; load defaults 0 = keep current).
         "nudges_total": getattr(agent, "_degenerate_nudges_total", 0),
+        # All-time processing seconds (pause-excluded). NOT additive like the
+        # totals above: load CLOBBERS - the save IS the session's history, so
+        # loading a different save switches the history. Absent in older saves
+        # (the field post-dates them): load then starts the history at 0.
+        "alltime_processing_seconds": getattr(
+            agent, "alltime_processing_seconds", 0.0
+        ),
         # Reasoning-effort level ("/reasoning <level>"). Additive - absent in
         # older saves; load falls back to "off" (also on an unknown value).
         "reasoning_effort": getattr(agent, "reasoning_effort_level", "off"),
@@ -551,6 +558,14 @@ def load_context(agent: "Agent", path: Path | str) -> tuple[bool, str, bool]:
     # duration so the status bar's "dur:" starts from nothing rather than
     # showing time from a task that is no longer loaded.
     agent.task_clock.reset()
+
+    # The all-time history belongs to the SAVE: restore it by clobber -
+    # loading a different save switches the history. Older saves without the
+    # field start the history at 0. (task_clock above stays reset: dur: is
+    # the current task, alltime_processing_seconds is the thread.)
+    agent.alltime_processing_seconds = float(
+        context.get("alltime_processing_seconds", 0.0) or 0.0
+    )
 
     # Check for incomplete turn and set agent flag.
     # Set unconditionally (True or False) so a later /load of a complete

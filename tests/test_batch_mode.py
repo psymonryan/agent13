@@ -153,7 +153,7 @@ class TestBatchModeExitCodes:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=30,
+            timeout=60,
             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         )
         assert result.returncode != 0
@@ -166,7 +166,7 @@ class TestBatchModeExitCodes:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=30,
+            timeout=60,
             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         )
         # Should either exit with error or show usage
@@ -271,7 +271,12 @@ class TestBatchModeReadFlag:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=30,
+            # 90 s, not 60: this test spawns a REPL via `uv run`, and on the
+            # 5 GB Windows CI box a cold spawn under full-suite load (fresh
+            # extract, Defender scanning) has blown 30 s and then 60 s
+            # budgets (4506/1 full run, Dec 27). The test itself takes
+            # ~7 s alone on the box.
+            timeout=90,
             env=mock_provider_env,
             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         )

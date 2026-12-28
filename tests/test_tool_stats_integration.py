@@ -28,7 +28,7 @@ def _agent():
     return agent
 
 
-def _tool_call(arguments: str, name: str = "command"):
+def _tool_call(arguments: str, name: str = "run_command"):
     """A stream that asks for one tool call, then a stream that answers."""
 
     async def first(*args, **kwargs):
@@ -68,8 +68,8 @@ class TestAnEmptyArgumentCallIsAVisibleFailure:
 
         await _run(agent, _tool_call("{}"))
 
-        assert agent.tool_stats.calls["command"] == 1
-        assert "command" not in agent.tool_stats.successes
+        assert agent.tool_stats.calls["run_command"] == 1
+        assert "run_command" not in agent.tool_stats.successes
         summary = get_tool_stats_summary(agent)
         assert summary["total_calls"] == 1
         assert summary["total_failures"] == 1
@@ -87,7 +87,7 @@ class TestAnEmptyArgumentCallIsAVisibleFailure:
         out = execute_tools(agent).message
 
         assert "Tool Usage  0/1 successful (0%)" in out
-        assert "  command  0/1" in out
+        assert "  run_command  0/1" in out
         # The empty combo is the signature of the provider dropping the
         # parameters - it must be named, not printed as a blank.
         assert "(no arguments)=0/1" in out
@@ -122,7 +122,7 @@ class TestAnArgumentTheToolRejects:
 
         await _run(agent, _tool_call('{"mode": "bogus"}'))
 
-        assert agent.tool_stats.calls["command"] == 1
-        assert "command" not in agent.tool_stats.successes
+        assert agent.tool_stats.calls["run_command"] == 1
+        assert "run_command" not in agent.tool_stats.successes
         out = execute_tools(agent).message
         assert "modes: bogus=0/1" in out

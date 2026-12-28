@@ -10,7 +10,7 @@ from tools.security import (
     get_session_sandbox_mode,
 )
 
-__all__ = ["command", "set_session_sandbox_mode", "get_session_sandbox_mode"]
+__all__ = ["run_command", "set_session_sandbox_mode", "get_session_sandbox_mode"]
 from agent13.sandbox import MAX_COMMAND_TIMEOUT, run_sandboxed_async
 from agent13.remote_exec import run_remote_command
 from agent13.remote_jobs import detach_remote_job, poll_remote_job
@@ -31,7 +31,7 @@ def _arg_error(message: str) -> dict:
 
 
 @tool(is_async=True, required=["command"])
-async def command(
+async def run_command(
     command: Optional[str] = None,
     timeout: Optional[float] = None,
     remote: Optional[str] = None,

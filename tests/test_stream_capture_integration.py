@@ -6,7 +6,7 @@ ALREADY-truncated 100,214-byte envelope and called it "full output ... for
 reference". After the fix the sandbox's capture spills the COMPLETE stream
 and the model-facing marker names that complete file.
 
-These run through execute_tool("command", ...) so the bounding layer is in
+These run through execute_tool("run_command", ...) so the bounding layer is in
 the loop: the assertions cover BOTH layers - the file is complete and the
 envelope no longer triggers a second (misleading) spill.
 """
@@ -35,7 +35,7 @@ async def test_two_mb_command_spills_a_complete_file():
     set_session_sandbox_mode(SandboxMode.OFF)
     try:
         result = await execute_tool(
-            "command",
+            "run_command",
             {"command": "head -c 2000000 /dev/zero | tr '\\0' 'a'"},
         )
         data = json.loads(result)
@@ -76,7 +76,7 @@ async def test_timeout_with_large_output_spills_too():
     set_session_sandbox_mode(SandboxMode.OFF)
     try:
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": (
                     "head -c 500000 /dev/zero | tr '\\0' 'b'; sleep 30"

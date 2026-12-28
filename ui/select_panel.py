@@ -178,6 +178,11 @@ class SelectionPanel(Static):
         self.allow_text = allow_text
         self.cursor = 0
         self.text = ""
+        # Insertion point WITHIN self.text (the row cursor above is a
+        # different thing). left/right/home/end move it, typing inserts at
+        # it, ctrl+u/ctrl+w delete around it (2026-12-23: ctrl+u did nothing
+        # and the caret was pinned to the end of the text).
+        self.text_cursor = 0
         self._window_start = 0
         # The recommendation: PLAIN text, escaped on the way in - it comes
         # from a model, and a "[bold]" in a label must not paint the panel.
@@ -375,7 +380,9 @@ class SelectionPanel(Static):
 
     def type_char(self, ch: str) -> None:
         if self.on_other:
-            self.text += ch
+            i = self.text_cursor
+            self.text = self.text[:i] + ch + self.text[i:]
+            self.text_cursor = i + 1
             if self.mode == "single":
                 # Single-select Other means "none of the above - my text":
                 # the radio clears so the panel SHOWS what will be sent.
@@ -388,8 +395,36 @@ class SelectionPanel(Static):
                     o.selected = False
 
     def backspace(self) -> None:
-        if self.on_other:
-            self.text = self.text[:-1]
+        if self.on_other and self.text_cursor > 0:
+            i = self.text_cursor
+            self.text = self.text[: i - 1] + self.text[i:]
+            self.text_cursor = i - 1
+
+    def _move_text_cursor(self, delta: int) -> None:
+        """left/right: move the insertion point, clamped into the text."""
+        self.text_cursor = max(0, min(len(self.text), self.text_cursor + delta))
+
+    def _kill_before_cursor(self) -> None:
+        """ctrl+u: delete the text BEFORE the cursor (the line-kill
+        convention; with no text before it, nothing changes)."""
+        self.text = self.text[self.text_cursor :]
+        self.text_cursor = 0
+
+    def _kill_word_before_cursor(self) -> None:
+        """ctrl+w: delete the word (and trailing spaces) left of the cursor."""
+        i = self.text_cursor
+        while i > 0 and self.text[i - 1] == " ":
+            i -= 1
+        while i > 0 and self.text[i - 1] != " ":
+            i -= 1
+        self.text = self.text[:i] + self.text[self.text_cursor :]
+        self.text_cursor = i
+
+    def _delete_forward(self) -> None:
+        """delete/forward-delete: the character AT the cursor."""
+        i = self.text_cursor
+        if i < len(self.text):
+            self.text = self.text[:i] + self.text[i + 1 :]
 
     def answer(self) -> dict:
         """The answer: the ticked rows AND the typed text, never one of them."""
@@ -421,6 +456,30 @@ class SelectionPanel(Static):
                 event.stop()
                 self.refresh()
             return
+        if self.on_other and key in (
+            "left", "right", "home", "end", "ctrl+a", "ctrl+e",
+            "ctrl+u", "ctrl+w", "delete",
+        ):
+            # Text-cursor editing inside the Other buffer (2026-12-23: ctrl+u
+            # fell through to the app and did nothing; left/right had no
+            # insertion point to move). up/down still navigate rows.
+            if key == "left":
+                self._move_text_cursor(-1)
+            elif key == "right":
+                self._move_text_cursor(1)
+            elif key in ("home", "ctrl+a"):
+                self.text_cursor = 0
+            elif key in ("end", "ctrl+e"):
+                self.text_cursor = len(self.text)
+            elif key == "ctrl+u":
+                self._kill_before_cursor()
+            elif key == "ctrl+w":
+                self._kill_word_before_cursor()
+            elif key == "delete":
+                self._delete_forward()
+            event.stop()
+            self.refresh()
+            return
         if key in ("up", "k"):
             self.move(-1)
         elif key in ("down", "j"):
@@ -438,6 +497,27 @@ class SelectionPanel(Static):
         else:
             return  # escape and anything unhandled stay the app's business
         event.stop()
+        self.refresh()
+
+    def on_paste(self, event) -> None:
+        """A terminal paste (cmd-V, voice dictation) arrives as ONE Paste
+        event, never as keystrokes - the bracketed-paste markers are parsed
+        by Textual before the widget sees anything, so on_key never fires.
+        Feed the text through the same path as typing.
+
+        Newlines and tabs become SPACES, not nothing: a row renders as one
+        line, and deleting the separator ran the words together ("hello
+        world" paste -> "helloworld", reported 2026-12-21 as corruption).
+        Other control characters are still skipped, and type_char inserts at
+        the text cursor, so a paste lands where the caret is.
+        """
+        if self.on_other:
+            for ch in event.text.replace("\r\n", "\n"):
+                if ch.isprintable():
+                    self.type_char(ch)
+                elif ch in "\r\n\t":
+                    self.type_char(" ")
+        event.stop()  # never leak to the app: the chat input is disabled
         self.refresh()
 
     # ── rendering ────────────────────────────────────────────────────────
@@ -494,10 +574,16 @@ class SelectionPanel(Static):
 
     def _render_other(self) -> str:
         pointer = "▸" if self.on_other else " "
-        if self.text:
-            body = f"[cyan]{self.text}[/cyan]" + ("▌" if self.on_other else "")
-        elif self.on_other:
-            body = "▌"
+        if self.on_other:
+            # The caret marks the INSERTION point, not the end of the text
+            # (left/right move it; typing inserts there).
+            i = self.text_cursor
+            if self.text:
+                body = f"[cyan]{self.text[:i]}[/cyan]▌[cyan]{self.text[i:]}[/cyan]"
+            else:
+                body = "▌"
+        elif self.text:
+            body = f"[cyan]{self.text}[/cyan]"
         else:
             body = "[dim](type here)[/dim]"
         row = f"{pointer} Other: {body}"

@@ -121,7 +121,7 @@ chain = 0
     return env, tmp_path
 
 
-def spawn_repl(env, timeout=30, extra_args=None):
+def spawn_repl(env, timeout=60, extra_args=None):
     args = [
         "run",
         "agent13",

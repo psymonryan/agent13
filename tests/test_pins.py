@@ -1,18 +1,14 @@
-"""The per-project pins store: the project's own file, and the migration.
+"""The per-project pins store: the project's own file.
 
 Pins live at ``<project>/.agent13/pins.toml`` since 2026-12-12 - the file IS
 the project, so a folder rename no longer orphans its pins. These tests pin
 the storage contract the typed helpers rely on:
 
-  * a write lands in the project's OWN file, never the central one;
+  * a write lands in the project's OWN file - there is no other store;
   * a scalar section stores its value under a semantic key (``mode``,
     ``enabled``, ``collapsed``, ``level``) and a map section (``[mcp]``,
     ``[tools]``) stores one ``name = "on"|"off"`` line per pin;
-  * a project with no local file is still READ from the legacy central store;
-  * ``migrate_project_pins`` writes the local file FIRST and only then prunes
-    that project's central entries, and is a no-op once a local file exists;
-  * a failed local write RAISES rather than falling back to the central store,
-    so the two stores cannot diverge;
+  * a failed local write RAISES rather than silently writing elsewhere;
   * a section this version does not know survives a rewrite.
 """
 
@@ -21,11 +17,12 @@ import tomllib
 import pytest
 
 from agent13 import pins
+from agent13.config_paths import get_config_dir
 
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """Temp config dir (the central store) + temp project dir as cwd."""
+    """Temp config dir + temp project dir as cwd."""
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
     monkeypatch.setenv("AGENT13_CONFIG_DIR", str(cfg_dir))
@@ -39,10 +36,6 @@ def _read_local(proj):
     return tomllib.loads(pins.local_pins_file(proj).read_text(encoding="utf-8"))
 
 
-def _read_central():
-    return tomllib.loads(pins._get_pins_file().read_text(encoding="utf-8"))
-
-
 class TestLocalStore:
     """Where a write goes, and the file's shape."""
 
@@ -51,10 +44,10 @@ class TestLocalStore:
         assert pins.local_pins_file(env).exists()
         assert pins.get_pinned_devel(env) is True
 
-    def test_the_central_file_is_never_written(self, env):
+    def test_no_central_file_is_written(self, env):
         pins.pin_devel(True, env)
         pins.set_mcp_pin("windows", "off", env)
-        assert not pins._get_pins_file().exists()
+        assert not (get_config_dir() / "pins.toml").exists()
 
     def test_no_path_key_the_file_is_the_project(self, env):
         pins.pin_devel(True, env)
@@ -165,108 +158,6 @@ class TestLocalStore:
         assert not pins.local_pins_file(other).exists()
 
 
-class TestCentralFallback:
-    """A project not yet migrated keeps working, read from the old store."""
-
-    def test_an_unmigrated_project_reads_from_central(self, env):
-        key = str(env.resolve())
-        pins.save_pins(
-            {
-                pins.SECTION_DEVEL: {key: True},
-                pins.SECTION_MCP: {key: {"windows": "off"}},
-            }
-        )
-        assert not pins.local_pins_file(env).exists()
-        assert pins.get_pinned_devel(env) is True
-        assert pins.get_mcp_pins(env) == {"windows": "off"}
-
-    def test_a_write_carries_the_central_pins_across(self, env):
-        """The first write migrates by construction: it persists the whole set."""
-        key = str(env.resolve())
-        pins.save_pins({pins.SECTION_DEVEL: {key: True}})
-        pins.set_mcp_pin("windows", "off", env)
-        assert pins.get_pinned_devel(env) is True
-        assert pins.get_mcp_pins(env) == {"windows": "off"}
-
-    def test_the_local_file_wins_once_it_exists(self, env):
-        key = str(env.resolve())
-        pins.save_pins({pins.SECTION_DEVEL: {key: True}})
-        pins.save_local_pins({pins.SECTION_DEVEL: False}, env)
-        assert pins.get_pinned_devel(env) is False
-
-
-class TestMigration:
-    """``migrate_project_pins``: local first, then prune, never wholesale."""
-
-    def test_entries_move_to_the_project_file(self, env):
-        key = str(env.resolve())
-        pins.save_pins(
-            {
-                pins.SECTION_DEVEL: {key: True},
-                pins.SECTION_SANDBOX: {key: "off"},
-                pins.SECTION_MCP: {key: {"windows": "off"}},
-                pins.SECTION_TOOLS: {key: {"command": "off"}},
-            }
-        )
-        assert pins.migrate_project_pins(env) is True
-
-        assert _read_local(env) == {
-            "devel": {"enabled": True},
-            "sandbox": {"mode": "off"},
-            "mcp": {"windows": "off"},
-            "tools": {"command": "off"},
-        }
-        assert pins.get_pinned_devel(env) is True
-        assert pins.get_mcp_pins(env) == {"windows": "off"}
-        assert pins.get_tool_pins(env) == {"command": "off"}
-
-    def test_the_projects_central_entries_are_removed(self, env):
-        key = str(env.resolve())
-        pins.save_pins({pins.SECTION_DEVEL: {key: True}})
-        pins.migrate_project_pins(env)
-        assert pins.SECTION_DEVEL not in _read_central()
-
-    def test_other_projects_are_left_alone(self, env):
-        key = str(env.resolve())
-        pins.save_pins(
-            {
-                pins.SECTION_DEVEL: {key: True, "/elsewhere": False},
-                pins.SECTION_SANDBOX: {"/elsewhere": "off"},
-            }
-        )
-        pins.migrate_project_pins(env)
-        central = _read_central()
-        assert central[pins.SECTION_DEVEL] == {"/elsewhere": False}
-        assert central[pins.SECTION_SANDBOX] == {"/elsewhere": "off"}
-
-    def test_it_is_idempotent(self, env):
-        key = str(env.resolve())
-        pins.save_pins({pins.SECTION_DEVEL: {key: True}})
-        assert pins.migrate_project_pins(env) is True
-        assert pins.migrate_project_pins(env) is False
-        assert pins.get_pinned_devel(env) is True
-
-    def test_nothing_to_move_is_a_no_op(self, env):
-        assert pins.migrate_project_pins(env) is False
-        assert not pins.local_pins_file(env).exists()
-
-    def test_an_unrelated_project_gets_no_file(self, env, tmp_path):
-        pins.save_pins({pins.SECTION_DEVEL: {"/somewhere/else": True}})
-        other = tmp_path / "other"
-        other.mkdir()
-        assert pins.migrate_project_pins(other) is False
-        assert not pins.local_pins_file(other).exists()
-
-    def test_a_local_file_short_circuits_it(self, env):
-        """Local wins; the central entry is left as a harmless orphan."""
-        key = str(env.resolve())
-        pins.save_pins({pins.SECTION_DEVEL: {key: True}})
-        pins.save_local_pins({pins.SECTION_DEVEL: False}, env)
-        assert pins.migrate_project_pins(env) is False
-        assert pins.get_pinned_devel(env) is False
-        assert _read_central()[pins.SECTION_DEVEL] == {key: True}
-
-
 class TestWriteFailure:
     """A failed local write must surface, not silently write elsewhere.
 
@@ -279,14 +170,6 @@ class TestWriteFailure:
         (env / ".agent13").write_text("not a directory")
         with pytest.raises(OSError):
             pins.pin_devel(True, env)
-        assert not pins._get_pins_file().exists(), (
-            "a failed local write must not fall back to the central store"
+        assert not (get_config_dir() / "pins.toml").exists(), (
+            "a failed local write must not write anywhere else"
         )
-
-    def test_a_failed_migration_is_non_fatal(self, env):
-        key = str(env.resolve())
-        pins.save_pins({pins.SECTION_DEVEL: {key: True}})
-        (env / ".agent13").write_text("not a directory")
-        assert pins.migrate_project_pins(env) is False
-        # The central entry is untouched, so the pin still reads.
-        assert pins.get_pinned_devel(env) is True

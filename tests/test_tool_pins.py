@@ -31,6 +31,7 @@ import pytest
 
 from agent13 import pins
 from agent13.commands import execute_tools, tool_rows
+from agent13.config_paths import get_config_dir
 from agent13.config import Config, tool_state
 from tools import apply_tool_filter, get_filtered_tools
 
@@ -63,14 +64,14 @@ def with_config(isolated, monkeypatch):
     """
 
     def _apply(body: str) -> Config:
-        cfg = _write_config(Path(pins._get_pins_file()).parent, body)
+        cfg = _write_config(get_config_dir(), body)
         monkeypatch.setattr("agent13.config.get_config", lambda: cfg)
         return cfg
 
     return _apply
 
 
-def _agent(offered=("read_file", "write_file", "command")):
+def _agent(offered=("read_file", "write_file", "run_command")):
     """A stub agent carrying the one thing /tools reads: the live tool list.
 
     ``MagicMock`` supplies ``mark_tool_config_dirty``, which the command calls
@@ -91,7 +92,7 @@ class _FakeMCP:
         return {k: list(v) for k, v in self._connected.items()}
 
 
-def _mcp_agent(connected=None, offered=("read_file", "command")):
+def _mcp_agent(connected=None, offered=("read_file", "run_command")):
     """A stub agent with a connected MCP manager behind it."""
     agent = _agent(offered)
     agent.mcp = _FakeMCP(connected)
@@ -104,10 +105,10 @@ def _mcp_agent(connected=None, offered=("read_file", "command")):
 class TestPinsStorage:
     def test_round_trip(self, isolated):
         assert pins.get_tool_pins(isolated) == {}
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         pins.set_tool_pin("tui_launch", "on", isolated)
         assert pins.get_tool_pins(isolated) == {
-            "command": "off",
+            "run_command": "off",
             "tui_launch": "on",
         }
 
@@ -117,35 +118,35 @@ class TestPinsStorage:
         The project's own file has no path key, so ``[tools]`` is a flat table
         rather than the central store's ``[tools."/abs/path"]`` nesting.
         """
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         text = pins.local_pins_file(isolated).read_text()
         assert "[tools]" in text
-        assert 'command = "off"' in text
+        assert 'run_command = "off"' in text
 
     def test_the_mcp_and_tools_sections_coexist(self, isolated):
         pins.set_mcp_pin("windows", "off", isolated)
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         assert pins.get_mcp_pins(isolated) == {"windows": "off"}
-        assert pins.get_tool_pins(isolated) == {"command": "off"}
+        assert pins.get_tool_pins(isolated) == {"run_command": "off"}
 
     def test_remove_one_tool_keeps_the_others(self, isolated):
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         pins.set_tool_pin("edit_file", "on", isolated)
-        assert pins.remove_tool_pin("command", isolated) is True
+        assert pins.remove_tool_pin("run_command", isolated) is True
         assert pins.get_tool_pins(isolated) == {"edit_file": "on"}
 
     def test_removing_the_last_tool_drops_the_table(self, isolated):
-        pins.set_tool_pin("command", "off", isolated)
-        pins.remove_tool_pin("command", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
+        pins.remove_tool_pin("run_command", isolated)
         assert pins.get_tool_pins(isolated) == {}
         assert "[tools]" not in pins.local_pins_file(isolated).read_text()
 
     def test_remove_returns_false_when_there_is_no_pin(self, isolated):
-        assert pins.remove_tool_pin("command", isolated) is False
+        assert pins.remove_tool_pin("run_command", isolated) is False
 
     def test_state_is_validated(self, isolated):
         with pytest.raises(ValueError):
-            pins.set_tool_pin("command", "maybe", isolated)
+            pins.set_tool_pin("run_command", "maybe", isolated)
 
     def test_the_store_does_not_validate_names(self, isolated):
         """A name the registry never heard of is still storable.
@@ -163,13 +164,13 @@ class TestPinsStorage:
 
 class TestFilter:
     def test_a_pin_off_excludes_a_tool_the_config_allows(self):
-        assert apply_tool_filter("command", None, None) is True
-        assert apply_tool_filter("command", None, None, {"command": "off"}) is False
+        assert apply_tool_filter("run_command", None, None) is True
+        assert apply_tool_filter("run_command", None, None, {"run_command": "off"}) is False
 
     def test_a_pin_on_revives_a_blacklisted_tool(self):
-        assert apply_tool_filter("command", None, ["command"]) is False
+        assert apply_tool_filter("run_command", None, ["run_command"]) is False
         assert (
-            apply_tool_filter("command", None, ["command"], {"command": "on"}) is True
+            apply_tool_filter("run_command", None, ["run_command"], {"run_command": "on"}) is True
         )
 
     def test_a_pin_on_beats_the_whitelist_without_flipping_it(self):
@@ -190,7 +191,7 @@ class TestFilter:
             is True
         )
         assert (
-            apply_tool_filter("command", ["read_file"], None, {"write_file": "on"})
+            apply_tool_filter("run_command", ["read_file"], None, {"write_file": "on"})
             is False
         )
 
@@ -213,8 +214,8 @@ class TestFilter:
         names = lambda **kw: {  # noqa: E731
             s["function"]["name"] for s in get_filtered_tools(**kw)
         }
-        assert "command" in names()
-        assert "command" not in names(tool_pins={"command": "off"})
+        assert "run_command" in names()
+        assert "run_command" not in names(tool_pins={"run_command": "off"})
         assert "tui_launch" not in names()  # devel group, out of mode
         assert "tui_launch" in names(tool_pins={"tui_launch": "on"}, devel=True)
 
@@ -235,13 +236,13 @@ class TestFilter:
 
 class TestToolState:
     def test_absent_pin_is_default_or_global(self):
-        assert tool_state("command", [], []) == (True, "default")
-        assert tool_state("command", [], ["command"]) == (False, "global")
-        assert tool_state("command", ["read_file"], []) == (False, "global")
+        assert tool_state("run_command", [], []) == (True, "default")
+        assert tool_state("run_command", [], ["run_command"]) == (False, "global")
+        assert tool_state("run_command", ["read_file"], []) == (False, "global")
 
     def test_a_pin_is_pinned_both_ways(self):
-        assert tool_state("command", [], [], {"command": "off"}) == (False, "pinned")
-        assert tool_state("command", [], ["command"], {"command": "on"}) == (
+        assert tool_state("run_command", [], [], {"run_command": "off"}) == (False, "pinned")
+        assert tool_state("run_command", [], ["run_command"], {"run_command": "on"}) == (
             True,
             "pinned",
         )
@@ -250,15 +251,15 @@ class TestToolState:
         cases = [
             (None, None),
             (["read_file"], None),
-            (None, ["command"]),
-            (None, None, {"command": "off"}),
-            (None, ["command"], {"command": "on"}),
+            (None, ["run_command"]),
+            (None, None, {"run_command": "off"}),
+            (None, ["run_command"], {"run_command": "on"}),
         ]
         for case in cases:
             enabled, disabled = case[0], case[1]
             pins_ = case[2] if len(case) > 2 else None
-            on, _source = tool_state("command", enabled, disabled, pins_)
-            assert on == apply_tool_filter("command", enabled, disabled, pins_)
+            on, _source = tool_state("run_command", enabled, disabled, pins_)
+            assert on == apply_tool_filter("run_command", enabled, disabled, pins_)
 
 
 # ── The row shape (shared by the listing and the panel) ──────────────────────
@@ -266,32 +267,32 @@ class TestToolState:
 
 class TestRows:
     def test_a_row_carries_its_state_and_source(self, isolated):
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         rows = dict((name, label) for name, label, _on in tool_rows(_agent()))
-        assert rows["command"] == "off (pinned)"
+        assert rows["run_command"] == "off (pinned)"
         assert rows["read_file"] == "on (default)"
 
     def test_the_third_element_is_the_tick_state(self, isolated):
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         ticks = {name: on for name, _label, on in tool_rows(_agent())}
-        assert ticks["command"] is False
+        assert ticks["run_command"] is False
         assert ticks["read_file"] is True
 
     def test_a_tool_out_of_mode_is_marked_not_available(self, isolated):
         """A devel tool is ON by config but not offered - the label must not lie."""
         rows = dict((name, label) for name, label, _on in tool_rows(_agent()))
         assert rows["tui_launch"] == "on (default) - not available"
-        assert "not available" not in rows["command"]
+        assert "not available" not in rows["run_command"]
 
     def test_an_off_tool_is_not_marked(self, with_config):
         """The label already explains the absence - no marker on top."""
         with_config(
             """
-            disabled_tools = ["command"]
+            disabled_tools = ["run_command"]
             """
         )
         rows = dict((name, label) for name, label, _on in tool_rows(_agent()))
-        assert rows["command"] == "off (global)"
+        assert rows["run_command"] == "off (global)"
 
     def test_a_stale_pinned_name_is_still_listed(self, isolated):
         """A pin on a tool that no longer exists must be clearable."""
@@ -426,26 +427,26 @@ class TestCommands:
 
     def test_pin_off_names_the_source_and_the_timing(self, isolated):
         agent = _agent()
-        result = execute_tools(agent, "off command")
+        result = execute_tools(agent, "off run_command")
         assert result.success
         assert "off for this project" in result.message
         assert "was on (default)" in result.message
         assert "next message" in result.message
-        assert pins.get_tool_pins() == {"command": "off"}
+        assert pins.get_tool_pins() == {"run_command": "off"}
         agent.mark_tool_config_dirty.assert_called_once()
 
     def test_pin_on_revives_a_blacklisted_tool(self, with_config):
         with_config(
             """
-            disabled_tools = ["command"]
+            disabled_tools = ["run_command"]
             """
         )
         agent = _agent()
-        result = execute_tools(agent, "on command")
+        result = execute_tools(agent, "on run_command")
         assert result.success
         assert "on for this project" in result.message
         assert "was off (global)" in result.message
-        assert pins.get_tool_pins() == {"command": "on"}
+        assert pins.get_tool_pins() == {"run_command": "on"}
 
     def test_unknown_tool_lists_the_names(self, isolated):
         agent = _agent()
@@ -471,30 +472,30 @@ class TestCommands:
 
     def test_reset_clears_the_pin(self, isolated):
         agent = _agent()
-        execute_tools(agent, "off command")
-        result = execute_tools(agent, "reset command")
+        execute_tools(agent, "off run_command")
+        result = execute_tools(agent, "reset run_command")
         assert result.success
         assert "pin cleared" in result.message
         assert "now on (default)" in result.message
         assert pins.get_tool_pins() == {}
 
     def test_reset_without_a_pin_says_so(self, isolated):
-        result = execute_tools(_agent(), "reset command")
+        result = execute_tools(_agent(), "reset run_command")
         assert result.success
         assert "no project pin to clear" in result.message
 
     def test_configure_asks_the_front_end_for_the_panel(self, isolated):
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         result = execute_tools(_agent(), "configure")
         assert result.success
         assert result.data.get("tools_configure") is True
         assert "Tools for this project" in result.message, (
             "front-ends without a panel render this text"
         )
-        assert "command: off (pinned)" in result.message
+        assert "run_command: off (pinned)" in result.message
 
     def test_the_listing_shows_what_the_pin_did(self, isolated):
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         message = execute_tools(_agent(), "configure").message
         assert "read_file: on (default)" in message
         assert "tui_launch: on (default) - not available" in message
@@ -508,7 +509,7 @@ class TestCompletion:
 
     Span-based, like /mcp: the partial is EVERYTHING after "/tools " and the
     chosen match replaces that whole span, so the second level must return
-    "off command", never a bare "command" - the latter would silently wipe the
+    "off run_command", never a bare "run_command" - the latter would silently wipe the
     verb the user had already typed.
     """
 
@@ -615,15 +616,15 @@ class TestApplyCycle:
             t["function"]["name"] for t in agent.tools
         }
         agent._rebuild_tools()
-        assert "command" in names()
+        assert "run_command" in names()
 
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         agent._rebuild_tools()
-        assert "command" not in names(), "the rebuilt list must honour the pin"
+        assert "run_command" not in names(), "the rebuilt list must honour the pin"
 
-        pins.remove_tool_pin("command", isolated)
+        pins.remove_tool_pin("run_command", isolated)
         agent._rebuild_tools()
-        assert "command" in names(), "clearing the pin restores the tool"
+        assert "run_command" in names(), "clearing the pin restores the tool"
 
     @pytest.mark.asyncio
     async def test_the_request_tool_list_honours_a_pin(self, isolated, monkeypatch):
@@ -638,11 +639,11 @@ class TestApplyCycle:
             return {t["function"]["name"] for t in await agent.get_all_tools()}
 
         agent._rebuild_tools()
-        assert "command" in await names()
+        assert "run_command" in await names()
 
-        pins.set_tool_pin("command", "off", isolated)
+        pins.set_tool_pin("run_command", "off", isolated)
         agent._rebuild_tools()  # what the turn boundary does
-        assert "command" not in await names(), "the model must not be offered it"
+        assert "run_command" not in await names(), "the model must not be offered it"
 
     def test_every_front_end_passes_the_pins(self):
         """The call sites are copy-pasted, so a new front-end can silently

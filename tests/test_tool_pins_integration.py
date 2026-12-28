@@ -39,7 +39,7 @@ from agent13 import pins
 # what the "(not available)" marker is about.
 OFFERED = [
     "check_map",
-    "command",
+    "run_command",
     "create_map",
     "edit_file",
     "edit_map",
@@ -179,8 +179,9 @@ async def test_configure_opens_the_panel_instead_of_printing(isolated):
         panel = await _open_panel(app, pilot)
 
         assert app.focused is panel, "the panel must take the keys"
+        await _walk_to(app, pilot, "run_command")
         rows = panel.render()
-        assert "command" in rows
+        assert "run_command" in rows
         assert "on (default)" in rows, "a row carries its state and its source"
         assert f"of {panel.row_count})" in rows, (
             "the tools do not fit: the panel windows (count derived, not "
@@ -232,11 +233,11 @@ async def test_unticking_a_tool_writes_the_pin_and_asks_for_the_apply(isolated):
         await pilot.pause()
 
         await _open_panel(app, pilot)
-        await _toggle(app, pilot, "command")  # starts ticked
+        await _toggle(app, pilot, "run_command")  # starts ticked
         await pilot.press("enter")
         await _settle(pilot)
 
-        assert pins.get_tool_pins() == {"command": "off"}
+        assert pins.get_tool_pins() == {"run_command": "off"}
         agent.mark_tool_config_dirty.assert_called_once()
         assert any("command: off" in t for t in _chat_texts(app)), (
             "the chat must say what changed"
@@ -246,20 +247,21 @@ async def test_unticking_a_tool_writes_the_pin_and_asks_for_the_apply(isolated):
 @pytest.mark.asyncio
 async def test_ticking_a_globally_disabled_tool_writes_a_pin(isolated):
     """The override works BOTH ways: on is a pin too."""
-    isolated('disabled_tools = ["command"]')
+    isolated('disabled_tools = ["run_command"]')
     app, agent = _make_app()
     async with app.run_test(size=(90, 30)) as pilot:
         await pilot.pause()
 
         panel = await _open_panel(app, pilot)
+        await _walk_to(app, pilot, "run_command")
         rows = panel.render()
         assert "off (global)" in rows, "the config filter's verdict is named"
 
-        await _toggle(app, pilot, "command")  # starts unticked
+        await pilot.press("space")  # starts unticked
         await pilot.press("enter")
         await _settle(pilot)
 
-        assert pins.get_tool_pins() == {"command": "on"}
+        assert pins.get_tool_pins() == {"run_command": "on"}
         agent.mark_tool_config_dirty.assert_called_once()
 
 
@@ -271,15 +273,15 @@ async def test_ticking_a_default_tool_back_clears_the_pin(isolated):
         await pilot.pause()
 
         await _open_panel(app, pilot)
-        await _toggle(app, pilot, "command")
+        await _toggle(app, pilot, "run_command")
         await pilot.press("enter")
         await _settle(pilot)
-        assert pins.get_tool_pins() == {"command": "off"}
+        assert pins.get_tool_pins() == {"run_command": "off"}
 
         # Re-open: the row now reads off (pinned). Ticking it back agrees with
         # the filter again, so the pin goes away rather than flipping to "on".
         await _open_panel(app, pilot)
-        await _toggle(app, pilot, "command")
+        await _toggle(app, pilot, "run_command")
         await pilot.press("enter")
         await _settle(pilot)
 
@@ -294,7 +296,7 @@ async def test_cancel_writes_nothing(isolated):
         await pilot.pause()
 
         await _open_panel(app, pilot)
-        await _toggle(app, pilot, "command")  # a real edit...
+        await _toggle(app, pilot, "run_command")  # a real edit...
         # ...then walk to Cancel the way the user would (the cursor wraps).
         for _ in range(app._select_panel.row_count):
             if app._select_panel.on_cancel:

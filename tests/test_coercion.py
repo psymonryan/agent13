@@ -103,7 +103,7 @@ class TestReverseCoercionStrExpected:
         """command param is str; sending int should convert to str,
         not cause a TypeError in subprocess.Popen()."""
         # LLM sends command: 42 instead of command: "42"
-        result = await execute_tool("command", {"command": 42})
+        result = await execute_tool("run_command", {"command": 42})
         result_dict = json.loads(result)
         # Should NOT be an unhandled TypeError from subprocess
         assert "error" not in result_dict or "TypeError" not in result_dict.get(
@@ -114,7 +114,7 @@ class TestReverseCoercionStrExpected:
     async def test_bash_command_as_list(self):
         """command param is str; sending list should produce a clear error,
         not pass through to subprocess.Popen (security risk)."""
-        result = await execute_tool("command", {"command": ["ls", "-la"]})
+        result = await execute_tool("run_command", {"command": ["ls", "-la"]})
         result_dict = json.loads(result)
         # subprocess.Popen(list) actually WORKS on Python (treated as argv)
         # but it bypasses shell=True safety — this is a security concern.

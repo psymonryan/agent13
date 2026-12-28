@@ -247,6 +247,11 @@ async def ask_user(
         return {
             "cancelled": True,
             "note": "the user cancelled the panel",
+            # The turn ENDS on a cancel: the turn loop reads this marker
+            # and breaks after recording the result, instead of spending
+            # another LLM round on the model's ack (user request,
+            # 2026-12-23: cancel should go back to idle).
+            "end_turn": True,
         }
     return {
         "selected": answer.get("selected"),

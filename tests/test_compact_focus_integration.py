@@ -99,7 +99,7 @@ api_key = "test-key"
     return env
 
 
-def spawn_repl(env, timeout=30):
+def spawn_repl(env, timeout=60):
     proc = spawn_process(
         "uv",
         args=["run", "agent13", "test_mock", "--repl", "--model", "mock-model"],

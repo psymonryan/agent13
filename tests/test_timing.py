@@ -461,6 +461,75 @@ class TestTurnTiming:
         assert tracker._turn_count == 1
 
 
+class TestPauseExclusion:
+    """A pause is not processing time: pause()/resume() bank the gap and
+    turn_end() subtracts it - including a pause still open at turn end."""
+
+    def test_paused_gap_excluded(self):
+        tracker = _make_tracker()
+        tracker.turn_start()
+        time.sleep(0.10)
+        tracker.pause()
+        time.sleep(0.30)  # the pause - must not count
+        tracker.resume()
+        duration = tracker.turn_end()
+
+        # Only the working segment (~0.10s), not the ~0.40s wall span.
+        assert 0.08 <= duration < 0.25
+
+    def test_pause_open_at_turn_end_is_banked(self):
+        """The task can end while paused (no resume); turn_end must close
+        the gap itself or the pause would leak into the total."""
+        tracker = _make_tracker()
+        tracker.turn_start()
+        time.sleep(0.10)
+        tracker.pause()
+        time.sleep(0.30)
+        duration = tracker.turn_end()
+
+        assert 0.08 <= duration < 0.25
+        assert tracker._paused_at is None
+
+    def test_multiple_gaps_accumulate(self):
+        tracker = _make_tracker()
+        tracker.turn_start()
+        time.sleep(0.05)
+        tracker.pause()
+        time.sleep(0.20)
+        tracker.resume()
+        time.sleep(0.05)
+        tracker.pause()
+        time.sleep(0.20)
+        tracker.resume()
+        duration = tracker.turn_end()
+
+        # Both gaps (~0.40s) excluded; wall span is ~0.50s.
+        assert duration < 0.30
+
+    def test_pause_outside_turn_is_noop(self):
+        tracker = _make_tracker()
+        tracker.pause()  # no turn running
+        assert tracker._paused_at is None
+
+        tracker.turn_start()
+        time.sleep(0.05)
+        tracker.resume()  # not paused
+        duration = tracker.turn_end()
+        assert duration >= 0.04
+
+    def test_turn_start_clears_prior_pause_state(self):
+        tracker = _make_tracker()
+        tracker.turn_start()
+        tracker.pause()
+        tracker.turn_end()  # banks the open gap; state must not carry over
+        tracker.turn_start()
+        assert tracker._paused_at is None
+        assert tracker._paused_total == 0.0
+        time.sleep(0.05)
+        duration = tracker.turn_end()
+        assert duration >= 0.04
+
+
 # ---------------------------------------------------------------------------
 # Session elapsed
 # ---------------------------------------------------------------------------

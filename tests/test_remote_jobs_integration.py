@@ -52,7 +52,7 @@ def test_detach_and_poll(localhost_ssh, tmp_path):
                             "mode": "detach",
                         }
                     ),
-                    "command",
+                    "run_command",
                     n,
                 ),
                 _final_chunk("tool_calls"),
@@ -83,7 +83,7 @@ def test_detach_and_poll(localhost_ssh, tmp_path):
                             "job_id": job_id,
                         }
                     ),
-                    "command",
+                    "run_command",
                     n,
                 ),
                 _final_chunk("tool_calls"),

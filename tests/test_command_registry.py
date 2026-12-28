@@ -922,7 +922,7 @@ class TestHistoryPreviews:
 
         args = json.dumps({"command": "echo a\necho b\n## Heading"})
 
-        assert "\n" not in C.format_tool_call_preview("command", args)
+        assert "\n" not in C.format_tool_call_preview("run_command", args)
 
     def test_tool_call_normal_still_works(self):
         import json
@@ -1969,8 +1969,8 @@ class TestStatusHandler:
 
         assert "last turn: 3s" in text
 
-    def test_resumed_section_only_when_resumed(self):
-        assert "Resumed session" not in C.run_command(
+    def test_total_processing_block_only_when_there_is_history(self):
+        assert "Total Processing" not in C.run_command(
             "status", self._agent(), ""
         ).message
 
@@ -1978,8 +1978,13 @@ class TestStatusHandler:
             resumed_turn_count=4, resumed_prompt_tokens=1000, resumed_completion_tokens=500
         )
         text = C.run_command("status", agent, "").message
-        assert "Resumed session" in text
-        assert "previous: 4 turns" in text
+        assert "Total Processing" in text
+        assert "run:" in text
+        # alltime = save + run: the 4 resumed turns, no run turns yet.
+        assert "alltime:" in text and "4 turns" in text
+        # The old blocks are gone.
+        assert "Resumed session" not in text
+        assert "previous:" not in text
 
     def test_no_bell_manager_reports_off(self):
         text = C.run_command("status", self._agent(), "").message

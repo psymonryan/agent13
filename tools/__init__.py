@@ -277,6 +277,10 @@ def tool(
         if max_result_chars is not None:
             _tool_max_result_chars[name] = max_result_chars
 
+        # Store the EXPLICIT required list for the executor's missing-argument
+        # guard (auto-required no-default params keep their TypeError path).
+        f._tool_required = list(required) if required else []
+
         return f
 
     # Handle both @tool and @tool(...) calling conventions
@@ -420,10 +424,38 @@ def _coerce_arguments(func: Callable, arguments: dict) -> dict:
     return coerced_args
 
 
+def _missing_required_guard(name: str, func, arguments: dict) -> "str | None":
+    """Executor error JSON when an EXPLICITLY required argument is absent.
+
+    Echoes the keys ACTUALLY received: "you sent it wrong" vs "it never
+    arrived" is undiagnosable from a bare missing-argument error (a field
+    report from another agent's harness, 2026-12-23 - its parallel calls
+    failed identically and a retry "fixed" them, with no way to tell a
+    transport drop from a model mistake). The shape is the executor's
+    {"error": ...} convention, which _tool_result_failed already scores as
+    a failure, so the /tools gauge stays honest.
+    """
+    required = getattr(func, "_tool_required", [])
+    missing = [r for r in required if r not in arguments]
+    if not missing:
+        return None
+    received = ", ".join(sorted(arguments)) if arguments else "nothing"
+    msg = (
+        f"Missing required argument: {', '.join(missing)} (received: {received}). "
+        "If you sent it, the arguments were dropped in transit - retry once; "
+        "a persistent drop is a harness bug, not yours."
+    )
+    return json.dumps({"error": msg, "missing": missing, "received": sorted(arguments)})
+
+
 async def _execute_async_tool(name: str, arguments: dict, log_event, log_error) -> "str | ToolResult":
     """Execute an async tool."""
     try:
         func = _async_registry[name]
+        guard = _missing_required_guard(name, func, arguments)
+        if guard:
+            log_event("tool_missing_required", {"name": name, "arguments": arguments})
+            return guard
         coerced_args = _coerce_arguments(func, arguments)
 
         # Check for timeout
@@ -479,6 +511,10 @@ async def _execute_sync_tool_in_executor(
     """Execute a sync tool in a thread pool executor."""
     try:
         func = _registry[name]
+        guard = _missing_required_guard(name, func, arguments)
+        if guard:
+            log_event("tool_missing_required", {"name": name, "arguments": arguments})
+            return guard
         coerced_args = _coerce_arguments(func, arguments)
 
         # Run sync function in executor

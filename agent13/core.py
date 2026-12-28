@@ -87,7 +87,7 @@ MUTATING_TOOLS = frozenset(
     {
         "write_file",
         "edit_file",
-        "command",
+        "run_command",
         "edit_map",
         "create_map",
         "remote_put",
@@ -493,6 +493,11 @@ class Agent:
         # the agent drives it (see _process_item / _wait_if_paused /
         # _set_status).
         self.task_clock = TaskClock()
+        # All-time processing seconds: additive, pause-excluded (fed by the
+        # tracker's per-turn duration), persisted in the save file and
+        # clobber-restored on load. Unlike task_clock it never resets on a
+        # new task - it is the session thread's history, not the task's.
+        self.alltime_processing_seconds = 0.0
         # Resumed-session stats, captured by /load so /status can show what
         # this session added on top of the save it started from.
         self.resumed_turn_count = 0
@@ -1594,6 +1599,10 @@ class Agent:
             # Freeze the task clock: a pause is not time on task. No-op when
             # no task is running (paused while idle).
             self.task_clock.pause()
+            # Mirror on the tracker: the turn total must exclude paused time.
+            # The tracker is front-end-owned and None until one attaches.
+            if self.tracker is not None:
+                self.tracker.pause()
             await self._set_status(AgentStatus.PAUSED)
             await self.emit(AgentEvent.PAUSED, {})
 
@@ -1606,12 +1615,16 @@ class Agent:
                     # Mid-turn resume: the caller continues the turn, so the
                     # queue is irrelevant — report what it is about to do.
                     self.task_clock.resume()
+                    if self.tracker is not None:
+                        self.tracker.resume()
                     await self._set_status(resume_status)
                 elif self.queue.pending_count > 0:
                     # Skip IDLE if there are queued items — go straight to
                     # WAITING so the user never sees "ready" between resume
                     # and processing the next item.
                     self.task_clock.resume()
+                    if self.tracker is not None:
+                        self.tracker.resume()
                     await self._set_status(AgentStatus.WAITING)
                 else:
                     # Nothing to continue: the task is over. Do NOT resume the
@@ -2735,6 +2748,8 @@ class Agent:
         self._session_started_at = datetime.datetime.now().isoformat()
         # /new_session ends the current task: no duration to carry over.
         self.task_clock.reset()
+        # New session identity: the all-time history starts over too.
+        self.alltime_processing_seconds = 0.0
 
     def _should_check_threshold(self, estimated_context: int) -> bool:
         """Gate for the auto-context threshold check at a safe point.

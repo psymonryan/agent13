@@ -132,6 +132,48 @@ async def test_startup_connect_updates_status_bar(isolated_config):
 
 
 @pytest.mark.asyncio
+async def test_startup_connect_message_renders_brackets_literally(
+    isolated_config,
+):
+    """The "MCP connected" line must show the server list plainly.
+
+    Regression: escape_markup escaped ']' too, and Textual unescapes '\\['
+    but not '\\]', so the line rendered as
+    ``MCP connected: ['web_research', 'fetch_server'\\]`` - a visible
+    backslash before the closing bracket.
+    """
+    mcp = FakeMCP(connecting=True)
+    mcp.connect_all = AsyncMock(
+        return_value={"web_research": ["search"], "fetch_server": ["fetch"]}
+    )
+    app = _make_app(mcp)
+
+    async with app.run_test():
+        await app._connect_mcp_on_startup()
+        rendered = " ".join(
+            str(n.render())
+            for n in app.query_one("#chat").query(".system-message")
+        )
+        assert "MCP connected: ['web_research', 'fetch_server']" in rendered
+        assert "\\]" not in rendered
+
+
+def test_escape_markup_escapes_open_brackets_only():
+    """Unit pin for the fix: ']' must not be backslash-escaped.
+
+    Textual unescapes '\\[' but not '\\]', so an escaped ']' renders with a
+    visible backslash. Escaping '[' alone is enough - a stray ']' is inert
+    in markup.
+    """
+    from ui.tui import escape_markup
+
+    assert escape_markup("['a', 'b']") == "\\['a', 'b']"
+    assert escape_markup("[steer]") == "\\[steer]"
+    assert escape_markup("plain") == "plain"
+    assert escape_markup("a\\b") == "a\\\\b"
+
+
+@pytest.mark.asyncio
 async def test_startup_connect_updates_status_bar_on_error(isolated_config):
     """A failed startup connect still refreshes the status bar."""
     mcp = FakeMCP(connecting=True)

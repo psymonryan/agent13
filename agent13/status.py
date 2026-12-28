@@ -172,6 +172,13 @@ class StatusData:
     last_turn_ago: Optional[str] = None  # "30s ago"
     turn_count: int = 0
     total_processing: str = "0s"
+    # Total Processing block: run = this process; alltime = save + run.
+    # The token/turn splits are filled by the /status handler (it owns the
+    # resumed-* snapshot); only the alltime seconds are formatted here.
+    alltime_processing: str = "0s"
+    alltime_turns: int = 0
+    run_tokens: int = 0
+    alltime_tokens: int = 0
 
     # ── Provider ──
     provider: str = ""
@@ -242,6 +249,7 @@ class StatusSource:
     session_started_at: str = ""
     turn_count: int = 0
     total_processing_time: float = 0.0
+    alltime_processing_seconds: float = 0.0
     # Provider
     provider: str = ""
     model: str = ""
@@ -356,6 +364,9 @@ class StatusSource:
             session_started_at=getattr(agent, "session_started_at", ""),
             turn_count=turn_count,
             total_processing_time=total_processing,
+            alltime_processing_seconds=getattr(
+                agent, "alltime_processing_seconds", 0.0
+            ),
             provider=provider,
             model=model,
             active_prompt=prompt_manager.active_prompt
@@ -396,6 +407,11 @@ def build_status(source: StatusSource) -> StatusData:
         if source.total_processing_time > 0
         else "0s"
     )
+    alltime_processing = (
+        format_duration(source.alltime_processing_seconds)
+        if source.alltime_processing_seconds > 0
+        else "0s"
+    )
     return StatusData(
         # Session
         agent_status=source.agent_status,
@@ -406,6 +422,7 @@ def build_status(source: StatusSource) -> StatusData:
         session_started_at=source.session_started_at,
         turn_count=source.turn_count,
         total_processing=total_processing,
+        alltime_processing=alltime_processing,
         # Provider
         provider=source.provider,
         model=source.model,

@@ -271,14 +271,14 @@ async def test_rebuild_numbers_tool_calls_and_results_per_turn():
                 {
                     "id": "tc_1",
                     "function": {
-                        "name": "command",
+                        "name": "run_command",
                         "arguments": '{"command": "ls"}',
                     },
                 },
                 {
                     "id": "tc_2",
                     "function": {
-                        "name": "command",
+                        "name": "run_command",
                         "arguments": '{"command": "pwd"}',
                     },
                 },
@@ -294,7 +294,7 @@ async def test_rebuild_numbers_tool_calls_and_results_per_turn():
                 {
                     "id": "tc_3",
                     "function": {
-                        "name": "command",
+                        "name": "run_command",
                         "arguments": '{"command": "whoami"}',
                     },
                 },
@@ -321,10 +321,10 @@ class TestToolWhatHeader:
     def test_call_header_carries_the_command(self):
         from ui.tui import ToolWidget
 
-        w = ToolWidget("command")
-        w.set_call("command", {"command": "git log --oneline -5"})
+        w = ToolWidget("run_command")
+        w.set_call("run_command", {"command": "git log --oneline -5"})
         assert "git log --oneline -5" in w._title_markup()
-        assert "⚙ command" in w._title_markup()
+        assert "⚙ run_command" in w._title_markup()
 
     def test_call_header_carries_the_filepath(self):
         from ui.tui import ToolWidget
@@ -345,8 +345,8 @@ class TestToolWhatHeader:
 
         from ui.tui import ToolWidget
 
-        w = ToolWidget("command")
-        w.set_call("command", {"command": "a" * 200})
+        w = ToolWidget("run_command")
+        w.set_call("run_command", {"command": "a" * 200})
         w._header_width = lambda: 60  # constrain the header's columns
         m = w._title_markup()
         visible = m.replace("[bold yellow]", "").replace("[/]", "")

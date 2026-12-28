@@ -69,6 +69,26 @@ _API_RETRY_BACKOFF = (5, 15, 45)
 REASONING_TOOL_CALL_NOTIFICATION_DURATION = 30.0  # seconds
 
 
+def _end_turn_requested(name: str, display_text) -> bool:
+    """Does this tool result ask the turn to end here?
+
+    Today only ask_user's CANCEL carries the marker (``end_turn: true``),
+    and only for that tool - the name gate keeps a stray marker in some
+    other tool's JSON from ending a turn. Detection parses the recorded
+    result: the executor json-encodes dict results (the command tool's
+    convention), so display_text is the encoded dict.
+    """
+    if name != "ask_user":
+        return False
+    try:
+        parsed = (
+            json.loads(display_text) if isinstance(display_text, str) else display_text
+        )
+    except (ValueError, TypeError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("end_turn") is True
+
+
 def _sanitize_json_args(tool_name: str, raw: str) -> str:
     """Validate and re-serialise tool call arguments for message history.
 
@@ -441,6 +461,8 @@ class Turn:
         # A tool-calls round is a clean completion: it breaks the
         # consecutive-degenerate-ends streak (plan decision 3).
         self.agent._degenerate_streak = 0
+        # Set when a tool asks the turn to end (ask_user cancel).
+        end_turn = False
         # If a restart just happened, this is what it did first.
         # The parsed calls are in hand here, which is why the
         # probe hangs off this site.
@@ -546,6 +568,9 @@ class Turn:
                 result.text if isinstance(result, ToolResult) else result
             )
 
+            if _end_turn_requested(name, display_text):
+                end_turn = True
+
             # Record tool statistics
             self.agent.tool_stats.record(name, arguments, display_text)
 
@@ -567,6 +592,18 @@ class Turn:
             self.agent.messages.append(tool_msg)
             for msg in extra_msgs:
                 self.agent.messages.append(msg)
+
+        # A cancelled ask_user ENDS the turn here: the result is already
+        # recorded above (history stays valid - every tool_call answered -
+        # and a batch's remaining calls still ran), and another LLM round
+        # would only spend tokens acknowledging a cancel the user just
+        # performed (2026-12-23: cancel should go back to idle).
+        if end_turn:
+            log_tps_event(
+                "agent_ask_user_cancelled",
+                {"note": "turn ended by the user's cancel, no ack round"},
+            )
+            return "break"
 
         # Safe pause point - check if pause requested.
         # Mid-turn resume: the loop continues to the next LLM

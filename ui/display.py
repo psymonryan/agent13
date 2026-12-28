@@ -171,7 +171,18 @@ class RichDisplay:
                 self._live_display.update(Markdown(self._response_buffer))
                 self._last_update_time = current_time
         else:
-            # Non-pretty mode: print raw text
+            # Non-pretty mode: print raw text. Break the line whenever a
+            # reasoning block ends mid-stream, so thinking and output never
+            # run together on one line (models interleave the two).
+            if self._in_reasoning:
+                self._print()
+                self._print()
+                self._print("[bold green]Assistant:[/bold green]")
+                self._in_reasoning = False
+            elif self._reasoning_folded_buf:
+                # Folded reasoning arrived after content started: flush its
+                # one-line hint on its own line before continuing.
+                self._flush_folded_reasoning(blank_before=True)
             self._print(text, end="")
 
     def _console_width(self) -> int:
@@ -190,11 +201,14 @@ class RichDisplay:
         """Cell budget for a folded reasoning 'what'."""
         return budget_for("Thoughts: ", self._console_width(), indicator=False)
 
-    def _flush_folded_reasoning(self) -> None:
+    def _flush_folded_reasoning(self, blank_before: bool = False) -> None:
         """Print the one-line 'what' for a folded reasoning block, once.
 
         No-op when nothing was buffered; idempotent (clears the buffer), so it
         can be called from both start_response() and complete_response().
+        ``blank_before`` leaves a blank line ahead of the hint - used when
+        content was already printed this stream, so the hint does not glue
+        onto the answer's last line.
         """
         buf, self._reasoning_folded_buf = self._reasoning_folded_buf, ""
         if not buf:
@@ -202,6 +216,9 @@ class RichDisplay:
         hint = truncate_line(first_line(buf), self._hint_budget())
         if not hint:
             return
+        if blank_before:
+            self._print()
+            self._print()
         if self.pretty:
             self._print(f"[dim]Thoughts: {escape_markup(hint)}[/]")
         else:
@@ -222,6 +239,11 @@ class RichDisplay:
         # Stop spinner and show "Thinking:" prefix before first reasoning token
         if not self._in_reasoning:
             self.stop_waiting()
+            if not self.pretty and self._in_content:
+                # Reasoning arriving after content this stream: leave a
+                # blank line so the block does not glue onto the answer.
+                self._print()
+                self._print()
             if self.pretty:
                 self._print("[italic cyan]Thinking:[/italic cyan] ", end="")
             else:
@@ -246,7 +268,8 @@ class RichDisplay:
         self.stop_waiting()
         # A turn can end on reasoning with no content after it (so
         # start_response() never ran); flush its one-line "what" here too.
-        self._flush_folded_reasoning()
+        # When content was printed, keep the hint off the answer's line.
+        self._flush_folded_reasoning(blank_before=self._in_content)
         # Finalize Live display if active
         if self._live_display:
             # Final update with complete buffer
@@ -277,6 +300,10 @@ class RichDisplay:
             seq: Per-turn 1-based index of this call in its batch - rendered
                 in the line so a result can be paired with its call.
         """
+        if not self.pretty and self._in_reasoning:
+            # End the reasoning line so the tool line does not glue onto it.
+            self._print()
+            self._in_reasoning = False
         label = f"{name} {seq}" if seq else name
         if self.toolview_collapsed:
             # Folded: one dim line carrying the "what" (the command running,

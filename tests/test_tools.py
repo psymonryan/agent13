@@ -1,9 +1,54 @@
 """Tests for agent.tools module."""
 
+import json
 import os
 import tempfile
 import pytest
 from agent13 import execute_tool, get_tools, get_tool_names, TOOLS
+
+
+class TestMissingRequiredGuard:
+    """The executor's missing-argument guard: a tool declaring required=
+    called WITHOUT that argument gets an error echoing the keys actually
+    received, so "sent wrong" vs "never arrived" is one glance (field
+    report from another agent's harness, 2026-12-23)."""
+
+    @pytest.mark.asyncio
+    async def test_async_path_echoes_the_received_keys(self):
+        result = await execute_tool("run_command", {"timeout": 5})
+        parsed = json.loads(result)
+        assert "Missing required argument: command" in parsed["error"]
+        assert "received: timeout" in parsed["error"]
+        assert parsed["received"] == ["timeout"]
+
+    @pytest.mark.asyncio
+    async def test_no_arguments_says_nothing(self):
+        result = await execute_tool("run_command", {})
+        parsed = json.loads(result)
+        assert parsed["received"] == []
+        assert "received: nothing" in parsed["error"]
+
+    @pytest.mark.asyncio
+    async def test_present_argument_runs_the_tool(self):
+        result = await execute_tool("run_command", {"command": "echo hi"})
+        assert "Missing required argument" not in result
+
+    @pytest.mark.asyncio
+    async def test_the_sync_path_guards_too(self):
+        import tools as tools_mod
+
+        def _dummy(x=None):
+            return "ran"
+
+        _dummy = tools_mod.tool(required=["x"])(_dummy)
+        tools_mod._registry[_dummy.__name__] = _dummy
+        try:
+            result = await execute_tool("_dummy", {"y": 1})
+            parsed = json.loads(result)
+            assert parsed["missing"] == ["x"]
+            assert "received: y" in parsed["error"]
+        finally:
+            tools_mod._registry.pop("_dummy", None)
 
 
 class TestExecuteTool:
@@ -75,7 +120,7 @@ class TestToolRequiredOverride:
     async def test_command_tool_declares_command_required(self):
         """command's parameter defaults to None, so only the override lists it."""
         tools = {t["function"]["name"]: t for t in get_tools()}
-        required = tools["command"]["function"]["parameters"].get("required")
+        required = tools["run_command"]["function"]["parameters"].get("required")
 
         assert required == ["command"]
 
@@ -107,6 +152,33 @@ class TestToolRequiredOverride:
         }
         assert schemas["override_derived"] == ["x"]
         assert schemas["all_default"] is None
+
+
+class TestCommandToolName:
+    """The shell tool is ``run_command`` with parameter ``command`` (2026-12-26).
+
+    The rename removes the only tool-name == parameter-name collision in the
+    roster: Qwen4-family and Muse-Glimmer models drop the opening parameter
+    tag when the two names repeat (evidence:
+    docs_archive/finding_2026-12-26_agent13_command_tool_name_collision.md).
+    """
+
+    def test_schema_is_run_command_with_command_parameter(self):
+        tools = {t["function"]["name"]: t for t in get_tools()}
+        assert "command" not in tools, "the old name is gone (clean break)"
+        params = tools["run_command"]["function"]["parameters"]
+        assert "command" in params["properties"]
+        assert params["required"] == ["command"]
+
+    def test_no_tool_repeats_its_name_as_a_parameter(self):
+        """The collision that triggered the dropped opener must stay gone."""
+        collisions = [
+            (t["function"]["name"], name)
+            for t in get_tools()
+            for name in t["function"]["parameters"].get("properties", {})
+            if name == t["function"]["name"]
+        ]
+        assert collisions == []
 
 
 class TestGetToolNames:

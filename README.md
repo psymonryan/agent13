@@ -69,7 +69,7 @@ Actually, since I implemented this, most other agent harnesses can now do this i
 
 **Skills and MCP** Built in - As you would expect. They are now versioned, so if the ones I provide get updated, then yours will update also (unless you changed them, then you get a toast warning)
 
-**Sandbox mode.** Five security profiles from unrestricted to macOS Seatbelt sandboxing. Tools run isolated by default; escalate only when needed. Configurable per-session (`--sandbox`) or per-tool. (Note: command tool sandboxing currently macOS-only via Seatbelt.)
+**Sandbox mode.** Five security profiles from unrestricted to macOS Seatbelt sandboxing. Tools run isolated by default; escalate only when needed. Configurable per-session (`--sandbox`) or per-tool. (Note: `run_command` tool sandboxing currently macOS-only via Seatbelt.)
 
 **Devel mode.** Toggle developer tools on/off at runtime. Hidden tools (TUI viewer, testing utilities) shown with `--devel` flag or `/devel on` in TUI. agent13 also comes with 'self development' tools, so if you ask the agent to change itself, it has tests and tools that help it change itself. So if you want to make your own mods, turn this on and let it self-modify.
 
@@ -96,7 +96,7 @@ If your terminal says `uv` is not recognised after installing, close and reopen 
 **From GitHub release** (recommended - latest stable):
 
 ```bash
-uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.2/agent13-0.7.2-py3-none-any.whl
+uv tool install https://github.com/psymonryan/agent13/releases/download/v0.7.3/agent13-0.7.3-py3-none-any.whl
 ```
 
 **From source** (for development):
@@ -325,8 +325,6 @@ MIT License - see [LICENSE](LICENSE) for details.
 Agent13 does not collect telemetry, so if something is confusing, useful, annoying, or missing, let me know.
 
 - **Bug reports**: https://github.com/psymonryan/agent13/issues
-- **Discussions**: https://github.com/psymonryan/agent13/discussions
-- **Source**: https://github.com/psymonryan/agent13
 
 ## Credits
 

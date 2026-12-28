@@ -382,7 +382,7 @@ class TestBashTool:
         from agent13 import get_tool_names
 
         names = get_tool_names()
-        assert "command" in names
+        assert "run_command" in names
 
     @pytest.mark.asyncio
     async def test_bash_tool_execution(self):
@@ -390,7 +390,7 @@ class TestBashTool:
         from agent13 import execute_tool
         import json
 
-        result = await execute_tool("command", {"command": "echo test"})
+        result = await execute_tool("run_command", {"command": "echo test"})
         data = json.loads(result)
         assert data["success"] is True
         assert "test" in data["stdout"]
@@ -403,7 +403,7 @@ class TestBashTool:
 
         # The sandbox parameter is no longer accepted - it's ignored if passed
         # The tool uses the session/config default
-        result = await execute_tool("command", {"command": "echo test"})
+        result = await execute_tool("run_command", {"command": "echo test"})
         data = json.loads(result)
         assert data["success"] is True
         # Sandbox mode should be the default (permissive-open)
@@ -435,7 +435,7 @@ class TestBashToolUseCases:
 
         # Run git status in project directory
         result = await execute_tool(
-            "command", {"command": "git status --porcelain && git log --oneline -3"}
+            "run_command", {"command": "git status --porcelain && git log --oneline -3"}
         )
         data = json.loads(result)
         # Git commands should succeed (we're in a git repo)
@@ -461,7 +461,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "find . -name '*.py' -type f | head -10 | xargs grep -l 'import' 2>/dev/null || echo 'no matches'"
             },
@@ -492,10 +492,10 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "uv pip list --outdated 2>&1 | head -20 || echo 'check complete'",
-                "timeout": 10,
+                "timeout": 30,
             },
         )
         data = json.loads(result)
@@ -523,7 +523,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "npm outdated --json 2>&1 | head -20 || echo 'no outdated'",
                 "timeout": 10,
@@ -561,7 +561,7 @@ class TestBashToolUseCases:
         # (python is already an allowed executable, so importing pytest
         # as a module works even when spawning the pytest binary is blocked)
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "uv run python -m pytest tests/test_sandbox.py::TestSandboxMode -v --tb=short 2>&1 | tail -20",
                 "timeout": 30,
@@ -590,7 +590,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "ps aux | grep -E '(python|node)' | grep -v grep | head -10 || echo 'none found'"
             },
@@ -618,7 +618,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "echo 'PATH:' $PATH | head -c 500 && echo '' && which python && python --version"
             },
@@ -645,7 +645,7 @@ class TestBashToolUseCases:
 
         # Generate large output (200KB of 'x' characters)
         result = await execute_tool(
-            "command", {"command": "python3 -c 'print(\"x\" * 200000)'"}
+            "run_command", {"command": "python3 -c 'print(\"x\" * 200000)'"}
         )
         data = json.loads(result)
         assert data["success"] is True
@@ -674,7 +674,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.PERMISSIVE_OPEN)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 https://httpbin.org/status/200",
                 "timeout": 15,
@@ -704,7 +704,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.PERMISSIVE_CLOSED)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "curl -s -o /dev/null -w '%{http_code}' https://httpbin.org/status/200 --connect-timeout 3",
                 "timeout": 10,
@@ -740,7 +740,7 @@ class TestBashToolUseCases:
         with tempfile.TemporaryDirectory() as tmpdir:
             # Create a simple "build" - just create a dist directory
             result = await execute_tool(
-                "command",
+                "run_command",
                 {
                     "command": f"mkdir -p {tmpdir}/dist && echo 'build output' > {tmpdir}/dist/bundle.js && ls -la {tmpdir}/dist/"
                 },
@@ -768,7 +768,7 @@ class TestBashToolUseCases:
 
         # Command that sleeps longer than timeout
         result = await execute_tool(
-            "command", {"command": "sleep 10 && echo 'done'", "timeout": 1}
+            "run_command", {"command": "sleep 10 && echo 'done'", "timeout": 1}
         )
         data = json.loads(result)
         assert data["success"] is False
@@ -841,7 +841,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         result = await execute_tool(
-            "command", {"command": "sleep 0.2 && echo 'completed'", "timeout": 5}
+            "run_command", {"command": "sleep 0.2 && echo 'completed'", "timeout": 5}
         )
         data = json.loads(result)
         assert data["success"] is True
@@ -870,7 +870,7 @@ class TestBashToolUseCases:
 
         # First command fails, second succeeds
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": cmd
             },
@@ -899,7 +899,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         result = await execute_tool(
-            "command",
+            "run_command",
             {
                 "command": "echo -e 'apple\\nbanana\\ncherry\\napricot' | grep 'a' | sort | head -2"
             },
@@ -932,7 +932,7 @@ class TestBashToolUseCases:
         test_file = "test_bash_write_temp.txt"
         try:
             result = await execute_tool(
-                "command",
+                "run_command",
                 {"command": f"echo 'test content' > {test_file} && cat {test_file}"},
             )
             data = json.loads(result)
@@ -957,7 +957,7 @@ class TestBashToolUseCases:
         set_session_sandbox_mode(SandboxMode.OFF)
 
         # Command that exits with specific code
-        result = await execute_tool("command", {"command": "exit 42"})
+        result = await execute_tool("run_command", {"command": "exit 42"})
         data = json.loads(result)
         assert data["success"] is False
         assert data["exit_code"] == 42
@@ -984,7 +984,7 @@ class TestBashToolUseCases:
         else:
             cmd = "echo 'to stdout' && echo 'to stderr' >&2"
 
-        result = await execute_tool("command", {"command": cmd})
+        result = await execute_tool("run_command", {"command": cmd})
         data = json.loads(result)
         assert "to stdout" in data["stdout"]
         assert "to stderr" in data["stderr"]

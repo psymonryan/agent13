@@ -1690,14 +1690,14 @@ class TestRestartProbe:
 
         with captured_events() as events:
             agent._probe_first_actions(
-                [self._call("command", command="python replace_workbook.py")]
+                [self._call("run_command", command="python replace_workbook.py")]
             )
 
         assert only(events, "first_action") == [
-            {"tool": "command", "target": "python replace_workbook.py"}
+            {"tool": "run_command", "target": "python replace_workbook.py"}
         ]
         assert only(events, "first_write") == [
-            {"tool": "command", "target": "python replace_workbook.py"}
+            {"tool": "run_command", "target": "python replace_workbook.py"}
         ]
         # Both known -> the probe is dropped, so one restart logs one pair.
         assert agent._restart_probe is None
@@ -1761,7 +1761,7 @@ class TestRestartProbe:
         agent = make_agent()
 
         with captured_events() as events:
-            agent._probe_first_actions([self._call("command", command="rm -rf /")])
+            agent._probe_first_actions([self._call("run_command", command="rm -rf /")])
 
         assert events == []
 
@@ -1771,10 +1771,10 @@ class TestRestartProbe:
         agent = self._armed(make_agent())
 
         with captured_events() as events:
-            agent._probe_first_actions([{"name": "command", "arguments": "{not json"}])
+            agent._probe_first_actions([{"name": "run_command", "arguments": "{not json"}])
 
-        assert only(events, "first_action") == [{"tool": "command", "target": ""}]
-        assert only(events, "first_write") == [{"tool": "command", "target": ""}]
+        assert only(events, "first_action") == [{"tool": "run_command", "target": ""}]
+        assert only(events, "first_write") == [{"tool": "run_command", "target": ""}]
 
     @pytest.mark.asyncio
     async def test_the_probe_survives_the_restart_that_armed_it(self):
@@ -1793,11 +1793,11 @@ class TestRestartProbe:
 
         with captured_events() as events:
             agent._probe_first_actions(
-                [self._call("command", command="python rebuild_workbook.py")]
+                [self._call("run_command", command="python rebuild_workbook.py")]
             )
 
         assert only(events, "first_write") == [
-            {"tool": "command", "target": "python rebuild_workbook.py"}
+            {"tool": "run_command", "target": "python rebuild_workbook.py"}
         ]
         assert agent._restart_probe is None
 
@@ -1833,7 +1833,7 @@ class TestRestartProbe:
                     {
                         "tool_calls": [
                             self._call(
-                                "command", command="python rebuild_workbook.py"
+                                "run_command", command="python rebuild_workbook.py"
                             )
                         ]
                     },
@@ -1848,10 +1848,10 @@ class TestRestartProbe:
             await agent._llm_turn()
 
         assert only(events, "first_action") == [
-            {"tool": "command", "target": "python rebuild_workbook.py"}
+            {"tool": "run_command", "target": "python rebuild_workbook.py"}
         ]
         assert only(events, "first_write") == [
-            {"tool": "command", "target": "python rebuild_workbook.py"}
+            {"tool": "run_command", "target": "python rebuild_workbook.py"}
         ]
         assert agent._restart_probe is None
 
@@ -1986,11 +1986,14 @@ class TestSessionChainCount:
         agent = make_agent()
         agent._chain_count = 20
         agent._session_started_at = "2026-09-21T14:32:00"
+        agent.alltime_processing_seconds = 120.0
 
         agent.reset_session_counters()
 
         assert agent._chain_count == 0
         assert agent._session_started_at != "2026-09-21T14:32:00"
+        # New session identity: the all-time history starts over.
+        assert agent.alltime_processing_seconds == 0.0
 
 
 # ────────────────────────────────────────────── Pre-turn threshold ──────────────────────────────────────────────

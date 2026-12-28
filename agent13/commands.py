@@ -2290,7 +2290,7 @@ def execute_status(agent, args: str = "") -> CommandResult:
     sd.resumed_prompt_tokens = agent.resumed_prompt_tokens
     sd.resumed_completion_tokens = agent.resumed_completion_tokens
 
-    lines = ["Session", f"  status: {sd.agent_status}", f"  run time: {sd.run_time}"]
+    lines = ["Session", f"  status: {sd.agent_status}", f"  uptime: {sd.run_time}"]
     if sd.session_started_at:
         try:
             start = datetime.fromisoformat(sd.session_started_at)
@@ -2310,37 +2310,23 @@ def execute_status(agent, args: str = "") -> CommandResult:
         lines.append(
             f"  last turn: {sd.last_turn_duration} (completed {sd.last_turn_ago})"
         )
-    if sd.turn_count > 0:
-        lines.append(
-            f"  turns: {sd.turn_count} | total processing: {sd.total_processing}"
+    if sd.turn_count > 0 or sd.resumed_turn_count > 0:
+        # Total Processing: run = this process; alltime = save + run. The
+        # token counters continue from the save, so the live totals ARE the
+        # all-time totals and the run split is the delta from the load.
+        sd.alltime_turns = sd.turn_count + sd.resumed_turn_count
+        sd.run_tokens = (sd.prompt_tokens - sd.resumed_prompt_tokens) + (
+            sd.completion_tokens - sd.resumed_completion_tokens
         )
-
-    if sd.resumed_turn_count > 0:
-        lines += ["", "Resumed session"]
-        if sd.resumed_saved_at:
-            try:
-                saved = datetime.fromisoformat(sd.resumed_saved_at)
-                ago = format_duration(_time.time() - saved.timestamp())
-                lines.append(f"  saved: {saved.strftime('%Y-%m-%d %H:%M')} ({ago} ago)")
-            except (ValueError, OSError):
-                pass
-        prev_p = fmt_tokens(sd.resumed_prompt_tokens)
-        prev_c = fmt_tokens(sd.resumed_completion_tokens)
-        prev_t = fmt_tokens(sd.resumed_prompt_tokens + sd.resumed_completion_tokens)
-        lines.append(
-            f"  previous: {sd.resumed_turn_count} turns | "
-            f"{prev_p} prompt / {prev_c} completion / {prev_t} total"
-        )
-        delta_p = fmt_tokens(sd.prompt_tokens - sd.resumed_prompt_tokens)
-        delta_c = fmt_tokens(sd.completion_tokens - sd.resumed_completion_tokens)
-        delta_t = fmt_tokens(
-            (sd.prompt_tokens - sd.resumed_prompt_tokens)
-            + (sd.completion_tokens - sd.resumed_completion_tokens)
-        )
-        lines.append(
-            f"  this session: {sd.turn_count} turns | "
-            f"{delta_p} prompt / {delta_c} completion / {delta_t} total"
-        )
+        sd.alltime_tokens = sd.prompt_tokens + sd.completion_tokens
+        lines += [
+            "",
+            "Total Processing",
+            f"  run:     {sd.total_processing} | {sd.turn_count} turns | "
+            f"{fmt_tokens(sd.run_tokens)} tokens",
+            f"  alltime: {sd.alltime_processing} | {sd.alltime_turns} turns | "
+            f"{fmt_tokens(sd.alltime_tokens)} tokens",
+        ]
 
     try:
         from agent13.config import get_config
@@ -2887,7 +2873,7 @@ def _collapse(text, max_len: int = 120) -> str:
 
 # The most informative argument per tool, for the /history tool-call line.
 _TOOL_KEY_ARGS = {
-    "command": "command",
+    "run_command": "command",
     "read_file": "filepath",
     "write_file": "filepath",
     "edit_file": "filepath",

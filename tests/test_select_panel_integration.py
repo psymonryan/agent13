@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from rich.console import Console
 from rich.text import Text
+from textual import events
 
 from agent13.durable_records import DurableRecords
 from agent13.queue import AgentQueue
@@ -210,6 +211,27 @@ async def test_typing_on_other_returns_both(isolated_config):
         await _settle(pilot)
 
         assert await task == {"selected": ["alpha"], "text": "azure"}
+
+
+@pytest.mark.asyncio
+async def test_paste_event_types_into_other(isolated_config):
+    """cmd-V in a real terminal arrives as ONE Textual Paste event (the
+    bracketed-paste markers are parsed before any widget sees the text), and
+    the app forwards it to the focused panel. This is the dispatch path the
+    unit tests - which call on_paste directly - cannot prove."""
+    app = _make_app()
+    async with app.run_test(size=(90, 26)) as pilot:
+        await pilot.pause()
+        task = await _open(app, pilot, mode="multi")
+
+        await pilot.press("down", "down")  # past beta, onto Other
+        app.post_message(events.Paste(text="azure\nridge"))
+        await _settle(pilot)
+        assert app._select_panel.text == "azure ridge"  # newlines -> spaces
+
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert await task == {"selected": [], "text": "azure ridge"}
 
 
 @pytest.mark.asyncio

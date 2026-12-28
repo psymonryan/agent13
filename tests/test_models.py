@@ -11,6 +11,7 @@ import pytest
 from agent13.models import (
     fetch_models,
     print_model_list,
+    refresh_models,
     resolve_from_list,
     resolve_model_selection,
 )
@@ -200,6 +201,45 @@ class TestFetchModels:
 
 
 # ── print_model_list ────────────────────────────────────────────
+
+
+class TestRefreshModels:
+    """The /model pre-refresh: replace the cache, or keep it on failure."""
+
+    def _agent_with_client(self, ids, cached):
+        mock_models = MagicMock()
+        mock_models.data = [MagicMock(id=i) for i in ids]
+        client = AsyncMock()
+        client.models.list.return_value = mock_models
+        agent = MagicMock()
+        agent.client = client
+        agent.available_models = cached
+        return agent
+
+    @pytest.mark.asyncio
+    async def test_installs_fresh_sorted_list(self):
+        """A successful fetch replaces the cache (sorted) and returns True."""
+        agent = self._agent_with_client(["gamma", "alpha"], ["stale"])
+
+        assert await refresh_models(agent) is True
+        assert agent.available_models == ["alpha", "gamma"]
+
+    @pytest.mark.asyncio
+    async def test_fetch_failure_keeps_cache(self):
+        """A failed fetch returns False and leaves the cache untouched."""
+        agent = self._agent_with_client([], ["stale-1", "stale-2"])
+        agent.client.models.list.side_effect = Exception("Connection refused")
+
+        assert await refresh_models(agent) is False
+        assert agent.available_models == ["stale-1", "stale-2"]
+
+    @pytest.mark.asyncio
+    async def test_empty_response_keeps_cache(self):
+        """An empty model list is not installed over a usable cache."""
+        agent = self._agent_with_client([], ["stale"])
+
+        assert await refresh_models(agent) is False
+        assert agent.available_models == ["stale"]
 
 
 class TestPrintModelList:

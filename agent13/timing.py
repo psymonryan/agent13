@@ -75,6 +75,11 @@ class TokenTimingTracker:
         self._turn_count: int = 0
         self._total_processing_time: float = 0.0
         self._session_elapsed_start: float | None = None
+        # Pause exclusion (per turn): a pause is not processing time. The
+        # agent calls pause()/resume() alongside task_clock.pause()/resume();
+        # turn_end() banks any gap still open when the turn ends.
+        self._paused_at: float | None = None
+        self._paused_total: float = 0.0
 
     @property
     def is_first_token(self) -> bool:
@@ -188,9 +193,36 @@ class TokenTimingTracker:
         if self._session_elapsed_start is not None:
             return
         self._session_elapsed_start = time.time()
+        self._paused_at = None
+        self._paused_total = 0.0
+
+    def pause(self) -> None:
+        """Freeze the turn clock: a pause is not processing time.
+
+        No-op when no turn is running or already paused. Mirrors
+        ``task_clock.pause()`` - the agent calls both at the same sites.
+        """
+        import time
+
+        if self._session_elapsed_start is not None and self._paused_at is None:
+            self._paused_at = time.time()
+
+    def resume(self) -> None:
+        """Bank the paused gap and restart the turn clock.
+
+        No-op when not paused. Mirrors ``task_clock.resume()``.
+        """
+        import time
+
+        if self._paused_at is not None:
+            self._paused_total += time.time() - self._paused_at
+            self._paused_at = None
 
     def turn_end(self) -> float | None:
         """Mark the end of a turn. Increments turn count and accumulates time.
+
+        Paused time (gaps banked by pause()/resume(), plus any pause still
+        open at turn end) is excluded from the accumulated total.
 
         Returns the duration of the turn in seconds, or None if turn_start
         was not called.
@@ -201,7 +233,12 @@ class TokenTimingTracker:
             return None  # turn_start not called — no-op
 
         now = time.time()
-        duration = now - self._session_elapsed_start
+        if self._paused_at is not None:
+            # A pause still open at turn end (the task ended while paused):
+            # bank the gap so the turn total never counts paused time.
+            self._paused_total += now - self._paused_at
+            self._paused_at = None
+        duration = now - self._session_elapsed_start - self._paused_total
         self._total_processing_time += duration
         self._turn_count += 1
         self._session_elapsed_start = None

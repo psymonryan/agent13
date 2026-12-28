@@ -111,13 +111,13 @@ def capturing_llm_server():
             m = re.search(r"full output saved to (\S+) for reference", content)
             assert m, "marker must name the spill file"
             return tool_call_response(
-                "command",
+                "run_command",
                 json.dumps({"command": extract_command(m.group(1))}),
                 usage,
             )
         else:
             return tool_call_response(
-                "command", json.dumps({"command": BLOB_COMMAND}), usage
+                "run_command", json.dumps({"command": BLOB_COMMAND}), usage
             )
 
         parts = [

@@ -35,7 +35,10 @@ jobs:
           python -m venv /tmp/audit-venv
           /tmp/audit-venv/bin/pip install --upgrade pip
           /tmp/audit-venv/bin/pip install pip-audit dist/*.whl
-          /tmp/audit-venv/bin/pip-audit
+          # CVE-2026-137940 (pillow ImageMath): no fix released; affects all
+          # pillow versions. agent13 does not use ImageMath directly. Same
+          # exception as utils/release.sh.
+          /tmp/audit-venv/bin/pip-audit --ignore-vuln CVE-2026-137940
 
       - name: Smoke test the built wheel
         run: |
